@@ -23,14 +23,17 @@ The output uses a Gazebo model layout below the ROS package directory:
 The model uses the relative URI `meshes/<mesh_name>.obj` for collision geometry and
 `meshes/<mesh_name>.glb` for visual geometry. The GLB embeds positions, normals,
 indices, and material definitions without an external `.bin` resource.
+IFC rendering properties are also imported where available: surface colors,
+transparency, roughness, reflectance, and blob or local image textures. Texture
+images are embedded into the GLB, and wall UV coordinates are generated for them.
 
 For visual rendering, the converter evaluates wall materials (including
 `IfcMaterialLayerSet` / `IfcMaterialLayer` associations from wall types) and writes
 separate glTF submeshes per resolved wall material so Gazebo can render different
-wall material colors. For layered walls, it also performs a per-layer face
-classification along the local wall thickness direction (respecting
-`IfcMaterialLayerSetUsage.LayerSetDirection` and `DirectionSense`) to assign wall
-faces to individual layer materials when feasible.
+wall material colors. Generated wall geometry material IDs are used first, because
+they preserve the IFC exporter’s correct inside/outside layer orientation. The
+wall thickness and `IfcMaterialLayerSetUsage.LayerSetDirection` / `DirectionSense`
+are retained as a fallback for geometries that do not expose material IDs.
 
 The generated world also includes a Gazebo `GridConfig` plugin sized from the IFC
 wall bounding box. The grid cell length, horizontal and vertical cell counts, and

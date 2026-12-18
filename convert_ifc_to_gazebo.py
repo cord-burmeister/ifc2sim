@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter
 import json
 import math
 import re
 import struct
 import sys
+from urllib.parse import unquote, urlparse
 from pathlib import Path
 from typing import Iterable
 
@@ -203,9 +205,6 @@ def _extract_material_layers(material) -> tuple[list[tuple[str, float]], int | N
         layers, _, _ = _extract_material_layers(getattr(material, "ForLayerSet", None))
         direction = (getattr(material, "LayerSetDirection", "") or "").upper()
         axis_index = {"AXIS1": 0, "AXIS2": 1, "AXIS3": 2}.get(direction, 1)
-        direction_sense = (getattr(material, "DirectionSense", "") or "").upper()
-        if direction_sense == "NEGATIVE":
-            layers = list(reversed(layers))
         return layers, axis_index, True
 
     if type_name == "IfcMaterialLayerSet":
@@ -277,6 +276,20 @@ def determine_dominant_material(weighted_materials: Iterable[tuple[str, float]])
     return weighted_counts.most_common(1)[0][0]
 
 
+def _geometry_material_names(geometry) -> dict[int, str]:
+    names: dict[int, str] = {}
+    materials = getattr(geometry, "materials", ()) or ()
+    for material_id, style in enumerate(materials):
+        instance = getattr(style, "instance", None)
+        name = (getattr(instance, "Name", "") or "").strip() if instance is not None else ""
+        if not name:
+            name = (getattr(style, "name", "") or "").strip()
+            name = re.sub(r"^IfcSurfaceStyle(?:Rendering|Shading)-\d+$", "", name).strip()
+        if name:
+            names[material_id] = name
+    return names
+
+
 def _classify_faces_by_material_layers(
     raw_vertices: list[float],
     raw_faces: list[int],
@@ -339,6 +352,169 @@ def material_appearance(material_name: str | None) -> tuple[str, tuple[float, fl
     return material_name, DEFAULT_WALL_COLOR, 0.8, 0.0
 
 
+def _surface_colour_values(colour) -> tuple[float, float, float] | None:
+    if colour is None:
+        return None
+    try:
+        return (
+            float(colour.Red),
+            float(colour.Green),
+            float(colour.Blue),
+        )
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _resolve_texture_source(texture, ifc_path: Path) -> tuple[bytes, str] | None:
+    is_a = getattr(texture, "is_a", None)
+    type_name = is_a() if callable(is_a) else ""
+
+    if type_name == "IfcBlobTexture":
+        raster_format = (getattr(texture, "RasterFormat", "") or "").lower()
+        raster_code = getattr(texture, "RasterCode", "") or ""
+        if isinstance(raster_code, str):
+            compact = "".join(raster_code.split())
+            if compact and set(compact) <= {"0", "1"} and len(compact) % 8 == 0:
+                data = bytes(
+                    int(compact[index:index + 8], 2)
+                    for index in range(0, len(compact), 8)
+                )
+            else:
+                try:
+                    data = bytes.fromhex(compact)
+                except Exception:
+                    try:
+                        data = base64.b64decode(compact, validate=True)
+                    except Exception:
+                        data = b""
+        elif isinstance(raster_code, (bytes, bytearray)):
+            data = bytes(raster_code)
+        else:
+            data = b""
+        if not data:
+            return None
+        if data.startswith(b"\xff\xd8\xff"):
+            mime_type = "image/jpeg"
+        elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime_type = "image/png"
+        elif data.startswith((b"GIF87a", b"GIF89a")):
+            mime_type = "image/gif"
+        elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            mime_type = "image/webp"
+        elif data.startswith(b"BM"):
+            mime_type = "image/bmp"
+        else:
+            mime_type = f"image/{raster_format}" if raster_format in ("png", "jpeg", "jpg", "gif", "bmp", "webp") else "application/octet-stream"
+        if mime_type == "image/jpg":
+            mime_type = "image/jpeg"
+        return data, mime_type
+
+    if type_name == "IfcImageTexture":
+        url = getattr(texture, "URLReference", None) or getattr(texture, "UrlReference", None)
+        if not url:
+            return None
+        parsed = urlparse(str(url))
+        if parsed.scheme == "file":
+            source_path = Path(unquote(parsed.path))
+        elif parsed.scheme:
+            return None
+        else:
+            source_path = Path(unquote(str(url)))
+            if not source_path.is_absolute():
+                source_path = ifc_path.parent / source_path
+        try:
+            data = source_path.read_bytes()
+        except (OSError, ValueError):
+            return None
+        suffix = source_path.suffix.lower()
+        mime_types = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".bmp": "image/bmp",
+            ".webp": "image/webp",
+        }
+        return data, mime_types.get(suffix, "application/octet-stream")
+
+    return None
+
+
+def extract_ifc_material_properties(ifc_file, ifc_path: Path, material_name: str | None) -> dict:
+    if not material_name:
+        return {}
+
+    surface_style = None
+    for style in ifc_file.by_type("IfcSurfaceStyle"):
+        style_name = getattr(style, "Name", None)
+        if style_name and str(style_name).strip().lower() == material_name.strip().lower():
+            surface_style = style
+            break
+
+    if surface_style is None:
+        for material in ifc_file.by_type("IfcMaterial"):
+            name = (getattr(material, "Name", "") or "").strip()
+            if name.lower() != material_name.strip().lower():
+                continue
+            for association in getattr(material, "HasAssociations", ()) or ():
+                relating = getattr(association, "RelatingMaterial", None)
+                if relating is not None:
+                    is_a = getattr(relating, "is_a", None)
+                    if callable(is_a) and relating.is_a("IfcSurfaceStyle"):
+                        surface_style = relating
+                        break
+            if surface_style is not None:
+                break
+
+    if surface_style is None:
+        return {}
+
+    result: dict = {}
+    textures: list[tuple[bytes, str]] = []
+    for component in getattr(surface_style, "Styles", ()) or ():
+        if component.is_a("IfcSurfaceStyleRendering") or component.is_a("IfcSurfaceStyleShading"):
+            colour = getattr(component, "SurfaceColour", None)
+            rgb = _surface_colour_values(colour)
+            if rgb is not None:
+                result["base_color"] = (*rgb, 1.0)
+
+            transparency = getattr(component, "Transparency", None)
+            if transparency is not None:
+                try:
+                    alpha = 1.0 - max(0.0, min(1.0, float(transparency)))
+                    current = result.get("base_color")
+                    if current is not None:
+                        result["base_color"] = (*current[:3], alpha)
+                except (TypeError, ValueError):
+                    pass
+
+            diffuse_colour = getattr(component, "DiffuseColour", None)
+            diffuse_rgb = _surface_colour_values(diffuse_colour)
+            if diffuse_rgb is not None:
+                result["base_color"] = (*diffuse_rgb, result.get("base_color", (1.0, 1.0, 1.0, 1.0))[3])
+
+            roughness = getattr(component, "SpecularRoughness", None)
+            if roughness is not None:
+                try:
+                    result["roughness"] = max(0.0, min(1.0, float(roughness)))
+                except (TypeError, ValueError):
+                    pass
+
+            reflectance = getattr(component, "ReflectanceMethod", None)
+            if reflectance == "METAL":
+                result["metallic"] = 0.85
+
+        if component.is_a("IfcSurfaceStyleWithTextures"):
+            for texture in getattr(component, "Textures", ()) or ():
+                resolved = _resolve_texture_source(texture, ifc_path)
+                if resolved is not None:
+                    textures.append(resolved)
+
+    if textures:
+        result["texture"] = textures[0]
+    return result
+
+
 def extract_wall_triangles(
     ifc_file,
     walls: Iterable[object],
@@ -382,6 +558,8 @@ def extract_wall_triangles(
             material_layers,
             layer_axis_index,
         )
+        geometry_material_names = _geometry_material_names(geometry)
+        geometry_material_ids = tuple(getattr(geometry, "material_ids", ()) or ())
 
         wall_vertex_start = len(vertices)
         for index in range(0, len(raw_vertices), 3):
@@ -403,7 +581,12 @@ def extract_wall_triangles(
             )
             faces.append(face)
             face_material = dominant_material
-            if face_materials is not None and face_index < len(face_materials):
+            if face_index < len(geometry_material_ids):
+                geometry_material_id = int(geometry_material_ids[face_index])
+                geometry_material_name = geometry_material_names.get(geometry_material_id)
+                if geometry_material_name:
+                    face_material = geometry_material_name
+            elif face_materials is not None and face_index < len(face_materials):
                 candidate_name = face_materials[face_index].strip()
                 if candidate_name:
                     face_material = candidate_name
@@ -488,6 +671,8 @@ def write_glb(
     path: Path,
     vertices: Iterable[tuple[float, float, float]],
     faces_by_material: dict[str, list[tuple[int, int, int]]],
+    ifc_file,
+    ifc_path: Path,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     vertices = list(vertices)
@@ -507,12 +692,37 @@ def write_glb(
     for nx, ny, nz in normals:
         normal_data.extend(struct.pack("<fff", nx, ny, nz))
 
+    xs = [vertex[0] for vertex in vertices]
+    ys = [vertex[1] for vertex in vertices]
+    zs = [vertex[2] for vertex in vertices]
+    x_span = max(xs) - min(xs)
+    y_span = max(ys) - min(ys)
+    z_span = max(zs) - min(zs)
+    if x_span >= y_span:
+        u_axis, v_axis = 0, 2
+    else:
+        u_axis, v_axis = 1, 2
+    u_values = (xs if u_axis == 0 else ys if u_axis == 1 else zs)
+    v_values = (xs if v_axis == 0 else ys if v_axis == 1 else zs)
+    u_min, u_max = min(u_values), max(u_values)
+    v_min, v_max = min(v_values), max(v_values)
+    u_span = u_max - u_min
+    v_span = v_max - v_min
+    uv_data = bytearray()
+    for vertex in vertices:
+        u = (vertex[u_axis] - u_min) / u_span if u_span > 1e-9 else 0.0
+        v = (vertex[v_axis] - v_min) / v_span if v_span > 1e-9 else 0.0
+        uv_data.extend(struct.pack("<ff", u, v))
+
     position_offset = 0
     normal_offset = len(position_data)
-    binary = position_data + normal_data
+    uv_offset = normal_offset + len(normal_data)
+    binary = position_data + normal_data + uv_data
+    binary += b"\x00" * ((-len(binary)) % 4)
     buffer_views = [
         {"buffer": 0, "byteOffset": position_offset, "byteLength": len(position_data), "target": 34962},
         {"buffer": 0, "byteOffset": normal_offset, "byteLength": len(normal_data), "target": 34962},
+        {"buffer": 0, "byteOffset": uv_offset, "byteLength": len(uv_data), "target": 34962},
     ]
     accessors = [
         {
@@ -527,24 +737,71 @@ def write_glb(
             "count": len(vertices),
             "type": "VEC3",
         },
+        {
+            "bufferView": 2,
+            "componentType": 5126,
+            "count": len(vertices),
+            "type": "VEC2",
+        },
     ]
     primitives = []
     materials = []
-    binary += b"\x00" * ((-len(binary)) % 4)
+    images = []
+    textures = []
+    samplers = []
 
     for material_index, (material_name, grouped_faces) in enumerate(material_faces):
         resolved_name, base_color, roughness, metallic = material_appearance(material_name)
-        materials.append(
-            {
-                "name": resolved_name,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": list(base_color),
-                    "metallicFactor": metallic,
-                    "roughnessFactor": roughness,
-                },
-                "doubleSided": True,
-            }
-        )
+        properties = extract_ifc_material_properties(ifc_file, ifc_path, material_name)
+        ifc_base_color = properties.get("base_color")
+        if ifc_base_color is not None:
+            base_color = tuple(float(value) for value in ifc_base_color)
+        roughness = float(properties.get("roughness", roughness))
+        metallic = float(properties.get("metallic", metallic))
+
+        pbr = {
+            "baseColorFactor": list(base_color),
+            "metallicFactor": metallic,
+            "roughnessFactor": roughness,
+        }
+        texture_info = properties.get("texture")
+        if texture_info is not None:
+            texture_data, mime_type = texture_info
+            binary += b"\x00" * ((-len(binary)) % 4)
+            image_offset = len(binary)
+            binary += texture_data
+            binary += b"\x00" * ((-len(binary)) % 4)
+            image_buffer_view = len(buffer_views)
+            buffer_views.append({
+                "buffer": 0,
+                "byteOffset": image_offset,
+                "byteLength": len(texture_data),
+            })
+            image_index = len(images)
+            images.append({
+                "name": f"{resolved_name}_texture",
+                "mimeType": mime_type,
+                "bufferView": image_buffer_view,
+            })
+            texture_index = len(textures)
+            if not samplers:
+                samplers.append({
+                    "magFilter": 9729,
+                    "minFilter": 9987,
+                    "wrapS": 10497,
+                    "wrapT": 10497,
+                })
+            textures.append({
+                "sampler": 0,
+                "source": image_index,
+            })
+            pbr["baseColorTexture"] = {"index": texture_index}
+
+        materials.append({
+            "name": resolved_name,
+            "pbrMetallicRoughness": pbr,
+            "doubleSided": True,
+        })
 
         index_data = bytearray()
         for a, b, c in grouped_faces:
@@ -569,7 +826,7 @@ def write_glb(
         )
         primitives.append(
             {
-                "attributes": {"POSITION": 0, "NORMAL": 1},
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
                 "indices": accessor_index,
                 "mode": 4,
                 "material": material_index,
@@ -599,6 +856,10 @@ def write_glb(
         "bufferViews": buffer_views,
         "accessors": accessors,
     }
+    if images:
+        gltf["images"] = images
+        gltf["textures"] = textures
+        gltf["samplers"] = samplers
     gltf["accessors"][0]["min"] = min_position
     gltf["accessors"][0]["max"] = max_position
 
@@ -986,7 +1247,7 @@ def convert(ifc_path: Path, output_package: Path, level_of_detail: str) -> tuple
     world_path = worlds_dir / f"{world_name}.world"
 
     write_obj(collision_mesh_path, vertices, faces)
-    write_glb(visual_mesh_path, vertices, faces_by_material)
+    write_glb(visual_mesh_path, vertices, faces_by_material, ifc_file, ifc_path)
     write_model(
         model_dir / "model.sdf",
         world_name,
