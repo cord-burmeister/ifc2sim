@@ -15,10 +15,12 @@ The defaults are:
 The output uses a Gazebo model layout below the ROS package directory:
 
 - `worlds/<model_name>.world`
-- `models/<model_name>/model.sdf`
-- `models/<model_name>/model.config`
-- `models/<model_name>/meshes/<mesh_name>.obj` for collision geometry
-- `models/<model_name>/meshes/<mesh_name>.glb` for self-contained visual geometry
+- `models/<model_name>_walls/model.sdf`
+- `models/<model_name>_walls/model.config`
+- `models/<model_name>_walls/meshes/<mesh_name>.obj` for collision geometry
+- `models/<model_name>_walls/meshes/<mesh_name>.glb` for self-contained visual geometry
+- `models/<model_name>_door_*/model.sdf` and `model.config` for each IFC door (when doors are enabled)
+- `models/<model_name>_door_*/meshes/frame.*` and `leaf.*` for each door frame/leaf collision and visual geometry
 
 The model uses the relative URI `meshes/<mesh_name>.obj` for collision geometry and
 `meshes/<mesh_name>.glb` for visual geometry. The GLB embeds positions, normals,
@@ -46,6 +48,41 @@ python3 convert_ifc_to_gazebo.py -i samples/willow-garage.ifc \
   -o x3plus_ws/src/willowgarage_maps/willowgarage_maps \
   --level-of-detail WallsOnly
 ```
+
+To include IFC doors as dedicated per-door Gazebo models:
+
+```bash
+python3 convert_ifc_to_gazebo.py -i samples/willow-garage.ifc \
+  -o x3plus_ws/src/willowgarage_maps/willowgarage_maps \
+  --open-doors --door-angle 90
+```
+
+`--include-doors` exports every IFC door as its own SDF model with:
+
+- a `frame_link` (visual + collision)
+- a `leaf_link` (visual + collision)
+- a `hinge_joint` between frame and leaf
+
+Door leaf materials such as handles and hardware are assigned to `leaf_link`.
+Separate hardware elements are also added when IFC aggregation, nesting, or
+element-connection relationships associate them with the door. In open-door
+mode, this attached geometry rotates with the leaf.
+
+Hinge placement accounts for left/right IFC definitions and reflected door
+transformations. When hinge material geometry is available, its position is
+used to anchor the revolute joint; otherwise the detected leaf edge is used.
+
+Double doors are split into independent leaf links and hinge joints. IFC panel
+operations are used to determine each leaf's hinge side; per-panel `angle`,
+`openingAngle`, or `swingAngle` properties are respected. If those properties
+are absent, both leaves use the configured open angle and hinge at opposite
+outside edges. Leaf faces are separated into dominant connected components, so
+small fixed meeting components between the panes remain with the frame. Only
+recognized hardware components are attached to their nearest leaf.
+
+`--open-doors` rotates each leaf/hardware mesh into the open state and sets its
+hinge joint to the IFC panel angle, or 90° when the panel does not define an
+angle.
 
 Prepare environment 
 
