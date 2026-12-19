@@ -1023,6 +1023,67 @@ def _resolve_texture_source(texture, ifc_path: Path) -> tuple[bytes, str] | None
     return None
 
 
+def _parse_texture_size(value) -> tuple[float, float] | None:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    try:
+        width, height = float(value[0]), float(value[1])
+    except (TypeError, ValueError):
+        return None
+    if width <= 0.0 or height <= 0.0:
+        return None
+    return width, height
+
+
+def _iter_material_texture_properties(ifc_file, material_name: str):
+    for material in ifc_file.by_type("IfcMaterial"):
+        if str(getattr(material, "Name", "") or "").strip().lower() != material_name.strip().lower():
+            continue
+        for association in getattr(material, "HasProperties", ()) or ():
+            for property_definition in getattr(association, "Properties", ()) or ():
+                nominal_value = getattr(property_definition, "NominalValue", None)
+                yield str(getattr(property_definition, "Name", "") or ""), getattr(
+                    nominal_value, "wrappedValue", nominal_value
+                )
+        for property_set in ifc_file.by_type("IfcMaterialProperties"):
+            if getattr(property_set, "Material", None) is not material:
+                continue
+            for property_definition in getattr(property_set, "Properties", ()) or ():
+                nominal_value = getattr(property_definition, "NominalValue", None)
+                yield str(getattr(property_definition, "Name", "") or ""), getattr(
+                    nominal_value, "wrappedValue", nominal_value
+                )
+
+
+def _texture_mapping_properties(texture) -> dict:
+    result: dict = {}
+    repeat_s = getattr(texture, "RepeatS", None)
+    repeat_t = getattr(texture, "RepeatT", None)
+    if repeat_s is not None:
+        result["repeat_s"] = bool(repeat_s)
+    if repeat_t is not None:
+        result["repeat_t"] = bool(repeat_t)
+
+    transform = getattr(texture, "TextureTransform", None)
+    if transform is not None:
+        try:
+            scale_u = float(getattr(transform, "Scale", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            scale_u = 1.0
+        try:
+            scale_v = float(getattr(transform, "Scale2", scale_u) or scale_u)
+        except (TypeError, ValueError):
+            scale_v = scale_u
+        if scale_u > 0.0 and scale_v > 0.0:
+            result["texture_size"] = (scale_u, scale_v)
+    return result
+
+
 def extract_ifc_material_properties(ifc_file, ifc_path: Path, material_name: str | None) -> dict:
     if not material_name:
         return {}
@@ -1049,12 +1110,15 @@ def extract_ifc_material_properties(ifc_file, ifc_path: Path, material_name: str
             if surface_style is not None:
                 break
 
-    if surface_style is None:
-        return {}
-
     result: dict = {}
     textures: list[tuple[bytes, str]] = []
-    for component in getattr(surface_style, "Styles", ()) or ():
+    for property_name, property_value in _iter_material_texture_properties(ifc_file, material_name):
+        if property_name.strip().lower() in ("texturesize", "texture size", "texturescale", "texture scale"):
+            parsed_size = _parse_texture_size(property_value)
+            if parsed_size is not None:
+                result["texture_size"] = parsed_size
+
+    for component in getattr(surface_style, "Styles", ()) or () if surface_style is not None else ():
         if component.is_a("IfcSurfaceStyleRendering") or component.is_a("IfcSurfaceStyleShading"):
             colour = getattr(component, "SurfaceColour", None)
             rgb = _surface_colour_values(colour)
@@ -1092,6 +1156,8 @@ def extract_ifc_material_properties(ifc_file, ifc_path: Path, material_name: str
                 resolved = _resolve_texture_source(texture, ifc_path)
                 if resolved is not None:
                     textures.append(resolved)
+                    result.update(_texture_mapping_properties(texture))
+                    break
 
     if textures:
         result["texture"] = textures[0]
@@ -1681,6 +1747,27 @@ def calculate_normals(
     return result
 
 
+def calculate_face_normal(
+    vertices: list[tuple[float, float, float]],
+    face: tuple[int, int, int],
+) -> tuple[float, float, float]:
+    a, b, c = face
+    ax, ay, az = vertices[a]
+    bx, by, bz = vertices[b]
+    cx, cy, cz = vertices[c]
+    ab = (bx - ax, by - ay, bz - az)
+    ac = (cx - ax, cy - ay, cz - az)
+    normal = (
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    )
+    length = math.sqrt(sum(value * value for value in normal))
+    if length <= 1e-12:
+        return (0.0, 0.0, 1.0)
+    return tuple(value / length for value in normal)
+
+
 def write_glb(
     path: Path,
     vertices: Iterable[tuple[float, float, float]],
@@ -1696,36 +1783,60 @@ def write_glb(
     all_faces = [face for _, grouped_faces in material_faces for face in grouped_faces]
     if not vertices or not all_faces:
         raise ConversionError("No wall geometry was produced by the IFC conversion")
-    normals = calculate_normals(vertices, all_faces)
+    unit_scale = get_unit_scale(ifc_file)
+    properties_by_material = {
+        material_name: extract_ifc_material_properties(ifc_file, ifc_path, material_name)
+        for material_name, _ in material_faces
+    }
+    expanded_vertices: list[tuple[float, float, float]] = []
+    expanded_normals: list[tuple[float, float, float]] = []
+    expanded_uvs: list[tuple[float, float]] = []
+    expanded_faces_by_material: list[tuple[str, list[tuple[int, int, int]]]] = []
+
+    for material_name, grouped_faces in material_faces:
+        properties = properties_by_material[material_name]
+        texture_size = properties.get("texture_size", (1.0, 1.0))
+        texture_width = float(texture_size[0]) * unit_scale
+        texture_height = float(texture_size[1]) * unit_scale
+        expanded_grouped_faces: list[tuple[int, int, int]] = []
+        for a, b, c in grouped_faces:
+            normal = calculate_face_normal(vertices, (a, b, c))
+            absolute_normal = tuple(abs(value) for value in normal)
+            dominant_axis = max(range(3), key=absolute_normal.__getitem__)
+            if dominant_axis == 0:
+                u_axis, v_axis = 1, 2
+            elif dominant_axis == 1:
+                u_axis, v_axis = 0, 2
+            else:
+                u_axis, v_axis = 0, 1
+
+            expanded_face: list[int] = []
+            for source_vertex_id in (a, b, c):
+                vertex = vertices[source_vertex_id]
+                expanded_face.append(len(expanded_vertices))
+                expanded_vertices.append(vertex)
+                expanded_normals.append(normal)
+                expanded_uvs.append(
+                    (
+                        vertex[u_axis] / texture_width if texture_width > 1e-9 else 0.0,
+                        vertex[v_axis] / texture_height if texture_height > 1e-9 else 0.0,
+                    )
+                )
+            expanded_grouped_faces.append(
+                (expanded_face[0], expanded_face[1], expanded_face[2])
+            )
+        expanded_faces_by_material.append((material_name, expanded_grouped_faces))
 
     position_data = bytearray()
-    for x, y, z in vertices:
+    for x, y, z in expanded_vertices:
         position_data.extend(struct.pack("<fff", x, y, z))
 
     normal_data = bytearray()
-    for nx, ny, nz in normals:
+    for nx, ny, nz in expanded_normals:
         normal_data.extend(struct.pack("<fff", nx, ny, nz))
 
-    xs = [vertex[0] for vertex in vertices]
-    ys = [vertex[1] for vertex in vertices]
-    zs = [vertex[2] for vertex in vertices]
-    x_span = max(xs) - min(xs)
-    y_span = max(ys) - min(ys)
-    z_span = max(zs) - min(zs)
-    if x_span >= y_span:
-        u_axis, v_axis = 0, 2
-    else:
-        u_axis, v_axis = 1, 2
-    u_values = (xs if u_axis == 0 else ys if u_axis == 1 else zs)
-    v_values = (xs if v_axis == 0 else ys if v_axis == 1 else zs)
-    u_min, u_max = min(u_values), max(u_values)
-    v_min, v_max = min(v_values), max(v_values)
-    u_span = u_max - u_min
-    v_span = v_max - v_min
     uv_data = bytearray()
-    for vertex in vertices:
-        u = (vertex[u_axis] - u_min) / u_span if u_span > 1e-9 else 0.0
-        v = (vertex[v_axis] - v_min) / v_span if v_span > 1e-9 else 0.0
+    for u, v in expanded_uvs:
         uv_data.extend(struct.pack("<ff", u, v))
 
     position_offset = 0
@@ -1742,19 +1853,19 @@ def write_glb(
         {
             "bufferView": 0,
             "componentType": 5126,
-            "count": len(vertices),
+            "count": len(expanded_vertices),
             "type": "VEC3",
         },
         {
             "bufferView": 1,
             "componentType": 5126,
-            "count": len(vertices),
+            "count": len(expanded_vertices),
             "type": "VEC3",
         },
         {
             "bufferView": 2,
             "componentType": 5126,
-            "count": len(vertices),
+            "count": len(expanded_vertices),
             "type": "VEC2",
         },
     ]
@@ -1764,9 +1875,9 @@ def write_glb(
     textures = []
     samplers = []
 
-    for material_index, (material_name, grouped_faces) in enumerate(material_faces):
+    for material_index, (material_name, grouped_faces) in enumerate(expanded_faces_by_material):
         resolved_name, base_color, roughness, metallic = material_appearance(material_name)
-        properties = extract_ifc_material_properties(ifc_file, ifc_path, material_name)
+        properties = properties_by_material[material_name]
         ifc_base_color = properties.get("base_color")
         if ifc_base_color is not None:
             base_color = tuple(float(value) for value in ifc_base_color)
@@ -1798,15 +1909,14 @@ def write_glb(
                 "bufferView": image_buffer_view,
             })
             texture_index = len(textures)
-            if not samplers:
-                samplers.append({
-                    "magFilter": 9729,
-                    "minFilter": 9987,
-                    "wrapS": 10497,
-                    "wrapT": 10497,
-                })
+            samplers.append({
+                "magFilter": 9729,
+                "minFilter": 9987,
+                "wrapS": 10497 if properties.get("repeat_s", True) else 33071,
+                "wrapT": 10497 if properties.get("repeat_t", True) else 33071,
+            })
             textures.append({
-                "sampler": 0,
+                "sampler": len(samplers) - 1,
                 "source": image_index,
             })
             pbr["baseColorTexture"] = {"index": texture_index}
@@ -1847,7 +1957,7 @@ def write_glb(
             }
         )
 
-    position_values = [value for vertex in vertices for value in vertex]
+    position_values = [value for vertex in expanded_vertices for value in vertex]
     min_position = [
         min(position_values[0::3]),
         min(position_values[1::3]),

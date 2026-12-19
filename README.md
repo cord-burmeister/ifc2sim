@@ -28,6 +28,9 @@ indices, and material definitions without an external `.bin` resource.
 IFC rendering properties are also imported where available: surface colors,
 transparency, roughness, reflectance, and blob or local image textures. Texture
 images are embedded into the GLB, and wall UV coordinates are generated for them.
+UV coordinates are projected per face using metre coordinates and the material's
+IFC `textureSize` / texture-transform scale, so textures repeat at their intended
+physical size instead of being stretched once across the whole building.
 
 For visual rendering, the converter evaluates wall materials (including
 `IfcMaterialLayerSet` / `IfcMaterialLayer` associations from wall types) and writes
