@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Convert an IFC building model to a Gazebo world containing walls only."""
+"""Convert an IFC building model to a Gazebo world containing walls and slabs."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-DEFAULT_IFC = "samples/willow-garage.ifc"
+DEFAULT_IFC = "samples/willow_garage.ifc"
 DEFAULT_OUTPUT_PACKAGE = r"\home\marvin\x3plus_ws\src\willowgarage_maps\willowgarage_maps"
 
 
@@ -56,6 +56,7 @@ def normalize_output_path(value: str) -> Path:
 
 
 def safe_name(value: str) -> str:
+    value = value.replace("-", "_")
     value = re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("._-")
     return value or "ifc_model"
 
@@ -150,6 +151,16 @@ def collect_walls(ifc_file) -> list[object]:
     return walls
 
 
+def collect_slabs(ifc_file) -> list[object]:
+    slabs: list[object] = []
+    seen_ids: set[int] = set()
+    for slab in ifc_file.by_type("IfcSlab"):
+        if id(slab) not in seen_ids:
+            seen_ids.add(id(slab))
+            slabs.append(slab)
+    return slabs
+
+
 def collect_doors(ifc_file) -> list[object]:
     doors: list[object] = []
     seen_ids: set[int] = set()
@@ -183,6 +194,10 @@ def _iter_wall_types(wall) -> Iterable[object]:
             relating_type = getattr(relation, "RelatingType", None)
             if relating_type is not None:
                 yield relating_type
+
+
+def _iter_element_types(element) -> Iterable[object]:
+    yield from _iter_wall_types(element)
 
 
 def _extract_weighted_materials(material, seen: set[int] | None = None) -> list[tuple[str, float]]:
@@ -314,6 +329,39 @@ def resolve_wall_material_layers(wall) -> tuple[list[tuple[str, float]], int]:
 
     for wall_type in _iter_wall_types(wall):
         for material in _iter_material_associations(wall_type):
+            layers, axis_index, from_usage = _extract_material_layers(material)
+            if layers:
+                return layers, axis_index if axis_index is not None else 1
+            if from_usage:
+                return [], 1
+
+    return [], 1
+
+
+def resolve_slab_weighted_materials(slab) -> list[tuple[str, float]]:
+    weighted_materials: list[tuple[str, float]] = []
+
+    for material in _iter_material_associations(slab):
+        weighted_materials.extend(_extract_weighted_materials(material))
+
+    if not weighted_materials:
+        for slab_type in _iter_element_types(slab):
+            for material in _iter_material_associations(slab_type):
+                weighted_materials.extend(_extract_weighted_materials(material))
+
+    return weighted_materials
+
+
+def resolve_slab_material_layers(slab) -> tuple[list[tuple[str, float]], int]:
+    for material in _iter_material_associations(slab):
+        layers, axis_index, from_usage = _extract_material_layers(material)
+        if layers:
+            return layers, axis_index if axis_index is not None else 1
+        if from_usage:
+            return [], 1
+
+    for slab_type in _iter_element_types(slab):
+        for material in _iter_material_associations(slab_type):
             layers, axis_index, from_usage = _extract_material_layers(material)
             if layers:
                 return layers, axis_index if axis_index is not None else 1
@@ -1164,9 +1212,12 @@ def extract_ifc_material_properties(ifc_file, ifc_path: Path, material_name: str
     return result
 
 
-def extract_wall_triangles(
+def _extract_element_triangles(
     ifc_file,
-    walls: Iterable[object],
+    elements: Iterable[object],
+    default_material: str,
+    resolve_weighted_materials,
+    resolve_material_layers,
 ) -> tuple[
     list[tuple[float, float, float]],
     list[tuple[int, int, int]],
@@ -1184,15 +1235,15 @@ def extract_wall_triangles(
     vertices: list[tuple[float, float, float]] = []
     faces: list[tuple[int, int, int]] = []
     faces_by_material: dict[str, list[tuple[int, int, int]]] = {}
-    wall_count = 0
+    element_count = 0
     unit_scale = get_unit_scale(ifc_file)
 
-    for wall in walls:
-        wall_count += 1
-        dominant_material = determine_dominant_material(resolve_wall_weighted_materials(wall)) or "IFC walls"
-        material_layers, layer_axis_index = resolve_wall_material_layers(wall)
+    for element in elements:
+        element_count += 1
+        dominant_material = determine_dominant_material(resolve_weighted_materials(element)) or default_material
+        material_layers, layer_axis_index = resolve_material_layers(element)
         try:
-            shape = geom.create_shape(settings, wall)
+            shape = geom.create_shape(settings, element)
             geometry = shape.geometry
             raw_vertices = geometry.verts
             raw_faces = geometry.faces
@@ -1210,7 +1261,7 @@ def extract_wall_triangles(
         geometry_material_names = _geometry_material_names(geometry)
         geometry_material_ids = tuple(getattr(geometry, "material_ids", ()) or ())
 
-        wall_vertex_start = len(vertices)
+        element_vertex_start = len(vertices)
         for index in range(0, len(raw_vertices), 3):
             x, y, z = (
                 float(raw_vertices[index]),
@@ -1224,9 +1275,9 @@ def extract_wall_triangles(
         for index in range(0, len(raw_faces), 3):
             face_index = index // 3
             face = (
-                wall_vertex_start + int(raw_faces[index]),
-                wall_vertex_start + int(raw_faces[index + 1]),
-                wall_vertex_start + int(raw_faces[index + 2]),
+                element_vertex_start + int(raw_faces[index]),
+                element_vertex_start + int(raw_faces[index + 1]),
+                element_vertex_start + int(raw_faces[index + 2]),
             )
             faces.append(face)
             face_material = dominant_material
@@ -1241,7 +1292,43 @@ def extract_wall_triangles(
                     face_material = candidate_name
             faces_by_material.setdefault(face_material, []).append(face)
 
-    return vertices, faces, faces_by_material, wall_count
+    return vertices, faces, faces_by_material, element_count
+
+
+def extract_wall_triangles(
+    ifc_file,
+    walls: Iterable[object],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[int, int, int]],
+    dict[str, list[tuple[int, int, int]]],
+    int,
+]:
+    return _extract_element_triangles(
+        ifc_file,
+        walls,
+        "IFC walls",
+        resolve_wall_weighted_materials,
+        resolve_wall_material_layers,
+    )
+
+
+def extract_slab_triangles(
+    ifc_file,
+    slabs: Iterable[object],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[int, int, int]],
+    dict[str, list[tuple[int, int, int]]],
+    int,
+]:
+    return _extract_element_triangles(
+        ifc_file,
+        slabs,
+        "IFC slabs",
+        resolve_slab_weighted_materials,
+        resolve_slab_material_layers,
+    )
 
 
 def _extract_face_subset(
@@ -1774,6 +1861,7 @@ def write_glb(
     faces_by_material: dict[str, list[tuple[int, int, int]]],
     ifc_file,
     ifc_path: Path,
+    material_mode: str = "TX",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     vertices = list(vertices)
@@ -1782,7 +1870,7 @@ def write_glb(
     ]
     all_faces = [face for _, grouped_faces in material_faces for face in grouped_faces]
     if not vertices or not all_faces:
-        raise ConversionError("No wall geometry was produced by the IFC conversion")
+        raise ConversionError("No wall or slab geometry was produced by the IFC conversion")
     unit_scale = get_unit_scale(ifc_file)
     properties_by_material = {
         material_name: extract_ifc_material_properties(ifc_file, ifc_path, material_name)
@@ -1889,7 +1977,7 @@ def write_glb(
             "metallicFactor": metallic,
             "roughnessFactor": roughness,
         }
-        texture_info = properties.get("texture")
+        texture_info = properties.get("texture") if material_mode == "TX" else None
         if texture_info is not None:
             texture_data, mime_type = texture_info
             binary += b"\x00" * ((-len(binary)) % 4)
@@ -2003,25 +2091,29 @@ def write_model(
     model_name: str,
     collision_mesh_name: str,
     visual_mesh_name: str,
+    link_name: str = "walls",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     collision_mesh_uri = xml_escape(f"meshes/{collision_mesh_name}")
     visual_mesh_uri = xml_escape(f"meshes/{visual_mesh_name}")
     model_name = xml_escape(model_name)
+    link_name = xml_escape(link_name)
+    collision_name = f"{link_name}_collision"
+    visual_name = f"{link_name}_visual"
 
     content = f"""<?xml version="1.0" ?>
 <sdf version="1.7">
   <model name="{model_name}">
     <static>true</static>
-    <link name="walls">
-      <collision name="walls_collision">
+    <link name="{link_name}">
+      <collision name="{collision_name}">
         <geometry>
           <mesh>
             <uri>{collision_mesh_uri}</uri>
           </mesh>
         </geometry>
       </collision>
-      <visual name="walls_visual">
+      <visual name="{visual_name}">
         <geometry>
           <mesh>
             <uri>{visual_mesh_uri}</uri>
@@ -2170,221 +2262,45 @@ def write_world(
     content = f"""<?xml version="1.0" ?>
 <sdf version="1.7">
   <world name="{world_name}">
-    <physics name="10ms" type="ode">
-      <max_step_size>0.01</max_step_size>
-      <real_time_factor>1.0</real_time_factor>
-    </physics>
-    <plugin filename="libgz-sim-physics-system.so" name="gz::sim::systems::Physics"/>
-    <plugin filename="libgz-sim-user-commands-system.so" name="gz::sim::systems::UserCommands"/>
-    <plugin filename="libgz-sim-scene-broadcaster-system.so" name="gz::sim::systems::SceneBroadcaster"/>
-    <scene>
-      <ambient>1 1 1</ambient>
-      <background>0.8 0.8 0.8</background>
-      <grid>false</grid>
-    </scene>
-    <gui fullscreen="0">
-      <plugin filename="MinimalScene" name="3D View">
-        <gz-gui>
-          <title>3D View</title>
-          <property type="bool" key="showTitleBar">false</property>
-          <property type="string" key="state">docked</property>
-        </gz-gui>
-        <engine>ogre2</engine>
-        <scene>scene</scene>
-        <ambient_light>0.4 0.4 0.4</ambient_light>
-        <background_color>0.8 0.8 0.8</background_color>
-        <camera_pose>{camera_x:.6f} {camera_y:.6f} {camera_z:.6f} 0 0.785398 0.785398</camera_pose>
-      </plugin>
-      <plugin filename="EntityContextMenuPlugin" name="Entity context menu">
-        <gz-gui>
-          <property key="state" type="string">floating</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="GzSceneManager" name="Scene Manager">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="InteractiveViewControl" name="Interactive view control">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="CameraTracking" name="Camera Tracking">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="MarkerManager" name="Marker manager">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="SelectEntities" name="Select Entities">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="Spawn" name="Spawn Entities">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="VisualizationCapabilities" name="Visualization Capabilities">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="WorldControl" name="World control">
-        <gz-gui>
-          <title>World control</title>
-          <property type="bool" key="showTitleBar">false</property>
-          <property type="bool" key="resizable">false</property>
-          <property type="double" key="height">72</property>
-          <property type="double" key="z">1</property>
-          <property type="string" key="state">floating</property>
-          <anchors target="3D View">
-            <line own="left" target="left"/>
-            <line own="bottom" target="bottom"/>
-          </anchors>
-        </gz-gui>
-        <play_pause>true</play_pause>
-        <step>true</step>
-        <start_paused>true</start_paused>
-        <use_event>true</use_event>
-      </plugin>
-      <plugin filename="WorldStats" name="World stats">
-        <gz-gui>
-          <title>World stats</title>
-          <property type="bool" key="showTitleBar">false</property>
-          <property type="bool" key="resizable">false</property>
-          <property type="double" key="height">110</property>
-          <property type="double" key="width">290</property>
-          <property type="double" key="z">1</property>
-          <property type="string" key="state">floating</property>
-          <anchors target="3D View">
-            <line own="right" target="right"/>
-            <line own="bottom" target="bottom"/>
-          </anchors>
-        </gz-gui>
-        <sim_time>true</sim_time>
-        <real_time>true</real_time>
-        <real_time_factor>true</real_time_factor>
-        <iterations>true</iterations>
-      </plugin>
-      <plugin filename="Shapes" name="Shapes">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="x" type="double">0</property>
-          <property key="y" type="double">0</property>
-          <property key="width" type="double">250</property>
-          <property key="height" type="double">50</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-          <property key="cardBackground" type="string">#666666</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="Lights" name="Lights">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="x" type="double">250</property>
-          <property key="y" type="double">0</property>
-          <property key="width" type="double">150</property>
-          <property key="height" type="double">50</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-          <property key="cardBackground" type="string">#666666</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="TransformControl" name="Transform control">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="x" type="double">0</property>
-          <property key="y" type="double">50</property>
-          <property key="width" type="double">250</property>
-          <property key="height" type="double">50</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-          <property key="cardBackground" type="string">#777777</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="Screenshot" name="Screenshot">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="x" type="double">250</property>
-          <property key="y" type="double">50</property>
-          <property key="width" type="double">50</property>
-          <property key="height" type="double">50</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-          <property key="cardBackground" type="string">#777777</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="CopyPaste" name="CopyPaste">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="x" type="double">300</property>
-          <property key="y" type="double">50</property>
-          <property key="width" type="double">100</property>
-          <property key="height" type="double">50</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-          <property key="cardBackground" type="string">#777777</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="GridConfig" name="Grid config">
-        <gz-gui>
-          <title>Grid Config</title>
-        </gz-gui>
-        <horizontal_cell_count>{horizontal_count}</horizontal_cell_count>
-        <vertical_cell_count>{vertical_count}</vertical_cell_count>
-        <cell_length>{cell_length:.6f}</cell_length>
-        <pose>{center_x:.6f} {center_y:.6f} {grid_z:.6f} 0 0 0</pose>
-      </plugin>
-      <plugin filename="ComponentInspector" name="Component inspector">
-        <gz-gui>
-          <property type="bool" key="showTitleBar">false</property>
-          <property type="string" key="state">docked</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="EntityTree" name="Entity tree">
-        <gz-gui>
-          <property type="bool" key="showTitleBar">false</property>
-          <property type="string" key="state">docked</property>
-        </gz-gui>
-      </plugin>
-    </gui>
+
+    <!-- Core simulation systems -->
+    <plugin filename="gz-sim-physics-system"
+            name="gz::sim::systems::Physics"/>
+
+    <plugin filename="gz-sim-sensors-system"
+            name="gz::sim::systems::Sensors"/>
+
+    <plugin filename="gz-sim-scene-broadcaster-system"
+            name="gz::sim::systems::SceneBroadcaster"/>
+
+    <plugin filename="gz-sim-user-commands-system"
+            name="gz::sim::systems::UserCommands"/>
+
+    <plugin filename="gz-sim-imu-system"
+            name="gz::sim::systems::Imu"/>
+
+        <scene>
+        <grid>false</grid>
+        </scene>
+      
+    <physics name='default_physics' default='0' type='ode'>
+        <max_step_size>0.001</max_step_size>
+        <!-- <max_step_size>0.0005</max_step_size> -->
+        <real_time_factor>1</real_time_factor>
+        <!-- 
+        To make your simulation run at a normal speed and ensure your ROS 2 topics publish at a reliable, 
+        steady frequency, you need to sync the math.
+        The calculation is: max_step_size × real_time_update_rate = real_time_factor.
+        If you want a target Real Time Factor (RTF) of 1 (real life speed) with a step size of 0.001, 
+        your rate must be 1000-->
+        <real_time_update_rate>1000</real_time_update_rate>
+        <ode>
+            <solver>
+              <thread_position_correction>1</thread_position_correction>
+              <island_threads>3</island_threads>
+            </solver>
+          </ode>
+     </physics>
 """
     for include_model_name, include_pose in include_models:
         escaped_include_name = xml_escape(include_model_name)
@@ -2421,6 +2337,7 @@ def convert(
     include_doors: bool = False,
     open_doors: bool = False,
     door_angle: float = 90.0,
+    material_mode: str = "TX",
 ) -> tuple[Path, Path, int, int]:
     if not ifc_path.is_file():
         raise ConversionError(f"IFC input file not found: {ifc_path}")
@@ -2431,6 +2348,12 @@ def convert(
     if normalized_level not in allowed_levels:
         raise ConversionError(
             f"Unsupported level of detail '{level_of_detail}'. Supported levels: WallsOnly, WallsAndDoors, WallsAndOpenDoors"
+        )
+
+    material_mode = material_mode.strip().upper()
+    if material_mode not in {"TX", "CO"}:
+        raise ConversionError(
+            f"Unsupported material mode '{material_mode}'. Supported modes: TX (textures), CO (colors)"
         )
 
     include_doors = include_doors or normalized_level in ("wallsanddoors", "wallsandopendoors") or open_doors
@@ -2450,6 +2373,8 @@ def convert(
 
     walls = collect_walls(ifc_file)
     wall_vertices, wall_faces, wall_faces_by_material, wall_count = extract_wall_triangles(ifc_file, walls)
+    slabs = collect_slabs(ifc_file)
+    slab_vertices, slab_faces, slab_faces_by_material, slab_count = extract_slab_triangles(ifc_file, slabs)
     door_count = 0
 
     base_name = safe_name(ifc_path.stem)
@@ -2460,10 +2385,10 @@ def convert(
     else:
         lod_name = "WallsOnly"
 
-    world_name = f"{base_name}_{lod_name}"
+    world_name = f"{base_name}_{lod_name}_{material_mode}"
     walls_model_name = f"{world_name}_walls"
-    walls_collision_mesh_name = f"{base_name}_{lod_name}_walls.obj"
-    walls_visual_mesh_name = f"{base_name}_{lod_name}_walls.glb"
+    walls_collision_mesh_name = f"{base_name}_{lod_name}_{material_mode}_walls.obj"
+    walls_visual_mesh_name = f"{base_name}_{lod_name}_{material_mode}_walls.glb"
 
     models_dir = output_package / "models"
     model_dir = models_dir / walls_model_name
@@ -2473,18 +2398,53 @@ def convert(
     visual_mesh_path = meshes_dir / walls_visual_mesh_name
     world_path = worlds_dir / f"{world_name}.world"
 
-    write_obj(collision_mesh_path, wall_vertices, wall_faces)
-    write_glb(visual_mesh_path, wall_vertices, wall_faces_by_material, ifc_file, ifc_path)
-    write_model(
-        model_dir / "model.sdf",
-        walls_model_name,
-        walls_collision_mesh_name,
-        walls_visual_mesh_name,
-    )
-    write_model_config(model_dir / "model.config", walls_model_name)
-
-    include_models: list[tuple[str, tuple[float, float, float]]] = [(walls_model_name, (0.0, 0.0, 0.0))]
+    include_models: list[tuple[str, tuple[float, float, float]]] = []
     all_vertices = list(wall_vertices)
+
+    if wall_vertices and wall_faces:
+        write_obj(collision_mesh_path, wall_vertices, wall_faces)
+        write_glb(
+            visual_mesh_path,
+            wall_vertices,
+            wall_faces_by_material,
+            ifc_file,
+            ifc_path,
+            material_mode,
+        )
+        write_model(
+            model_dir / "model.sdf",
+            walls_model_name,
+            walls_collision_mesh_name,
+            walls_visual_mesh_name,
+        )
+        write_model_config(model_dir / "model.config", walls_model_name)
+        include_models.append((walls_model_name, (0.0, 0.0, 0.0)))
+
+    if slab_vertices and slab_faces:
+        slabs_model_name = f"{world_name}_slabs"
+        slabs_collision_mesh_name = f"{base_name}_{lod_name}_{material_mode}_slabs.obj"
+        slabs_visual_mesh_name = f"{base_name}_{lod_name}_{material_mode}_slabs.glb"
+        slabs_model_dir = models_dir / slabs_model_name
+        slabs_meshes_dir = slabs_model_dir / "meshes"
+        write_obj(slabs_meshes_dir / slabs_collision_mesh_name, slab_vertices, slab_faces)
+        write_glb(
+            slabs_meshes_dir / slabs_visual_mesh_name,
+            slab_vertices,
+            slab_faces_by_material,
+            ifc_file,
+            ifc_path,
+            material_mode,
+        )
+        write_model(
+            slabs_model_dir / "model.sdf",
+            slabs_model_name,
+            slabs_collision_mesh_name,
+            slabs_visual_mesh_name,
+            "slabs",
+        )
+        write_model_config(slabs_model_dir / "model.config", slabs_model_name)
+        include_models.append((slabs_model_name, (0.0, 0.0, 0.0)))
+        all_vertices.extend(slab_vertices)
 
     if include_doors:
         doors = collect_doors(ifc_file)
@@ -2523,6 +2483,7 @@ def convert(
                 door_model["frame_faces_by_material"],
                 ifc_file,
                 ifc_path,
+                material_mode,
             )
             sdf_leaves: list[dict] = []
             for leaf_index, leaf in enumerate(door_model["leaves"], start=1):
@@ -2539,6 +2500,7 @@ def convert(
                     leaf["faces_by_material"],
                     ifc_file,
                     ifc_path,
+                    material_mode,
                 )
                 sdf_leaves.append(
                     {
@@ -2559,6 +2521,9 @@ def convert(
             )
             write_model_config(door_model_dir / "model.config", door_model_name)
             all_vertices.extend(door_model["frame_vertices"])
+
+    if not all_vertices:
+        raise ConversionError("No wall, slab, or door geometry was produced by the IFC conversion")
 
     write_world(world_path, world_name, all_vertices, include_models)
 
@@ -2618,6 +2583,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=90.0,
         help="Door opening angle in degrees for non-open-door exports (default: 90)",
     )
+    parser.add_argument(
+        "-m",
+        "--material-mode",
+        choices=("TX", "CO"),
+        default="TX",
+        type=str.upper,
+        help="glTF material mode: TX uses textures, CO uses IFC material colors (default: TX)",
+    )
     return parser
 
 
@@ -2639,6 +2612,7 @@ def main(argv: list[str] | None = None) -> int:
             include_doors=args.include_doors,
             open_doors=args.open_doors,
             door_angle=args.door_angle,
+            material_mode=args.material_mode,
         )
     except ConversionError as exc:
         parser.error(str(exc))

@@ -11,6 +11,7 @@ The defaults are:
 - IFC input: `samples/willow-garage.ifc`
 - ROS package output: `x3plus_ws\src\willowgarage_maps\willowgarage_maps`
 - Level of detail: `WallsOnly`
+- Material mode: `TX` (embedded IFC textures)
 
 The output uses a Gazebo model layout below the ROS package directory:
 
@@ -19,6 +20,8 @@ The output uses a Gazebo model layout below the ROS package directory:
 - `models/<model_name>_walls/model.config`
 - `models/<model_name>_walls/meshes/<mesh_name>.obj` for collision geometry
 - `models/<model_name>_walls/meshes/<mesh_name>.glb` for self-contained visual geometry
+- `models/<model_name>_slabs/model.sdf` and `model.config` for converted IFC slabs
+- `models/<model_name>_slabs/meshes/<mesh_name>.obj` and `.glb` for slab collision and visual geometry
 - `models/<model_name>_door_*/model.sdf` and `model.config` for each IFC door (when doors are enabled)
 - `models/<model_name>_door_*/meshes/frame.*` and `leaf.*` for each door frame/leaf collision and visual geometry
 
@@ -49,8 +52,24 @@ Options can also be supplied positionally or by name:
 ```bash
 python3 convert_ifc_to_gazebo.py -i samples/willow-garage.ifc \
   -o x3plus_ws/src/willowgarage_maps/willowgarage_maps \
-  --level-of-detail WallsOnly
+  --level-of-detail WallsOnly \
+  --material-mode TX
 ```
+
+Material mode is included in generated output names in addition to the level of
+detail:
+
+- `TX`: embed IFC textures into GLB materials
+- `CO`: use IFC material colors and omit embedded texture images
+
+For example:
+
+```bash
+python3 convert_ifc_to_gazebo.py -l WallsAndOpenDoors --material-mode CO
+```
+
+This produces names such as
+`willow-garage_WallsAndOpenDoors_CO`.
 
 To include IFC doors as dedicated per-door Gazebo models:
 
