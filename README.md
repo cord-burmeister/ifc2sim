@@ -22,8 +22,8 @@ The output uses a Gazebo model layout below the ROS package directory:
 - `models/<model_name>_walls/meshes/<mesh_name>.glb` for self-contained visual geometry
 - `models/<model_name>_slabs/model.sdf` and `model.config` for converted IFC slabs
 - `models/<model_name>_slabs/meshes/<mesh_name>.obj` and `.glb` for slab collision and visual geometry
-- `models/<model_name>_door_*/model.sdf` and `model.config` for each IFC door (when doors are enabled)
-- `models/<model_name>_door_*/meshes/frame.*` and `leaf.*` for each door frame/leaf collision and visual geometry
+- `models/<model_name>_door_*/model.sdf` and `model.config` for each IFC door instance (when doors are enabled)
+- `models/<model_name>_door_*/meshes/frame.*` and `leaf.*` for each door instance's frame/leaf collision and visual geometry
 
 The model uses the relative URI `meshes/<mesh_name>.obj` for collision geometry and
 `meshes/<mesh_name>.glb` for visual geometry. The GLB embeds positions, normals,
@@ -71,7 +71,7 @@ python3 convert_ifc_to_gazebo.py -l WallsAndOpenDoors --material-mode CO
 This produces names such as
 `willow-garage_WallsAndOpenDoors_CO`.
 
-To include IFC doors as dedicated per-door Gazebo models:
+To include IFC doors as reusable Gazebo models:
 
 ```bash
 python3 convert_ifc_to_gazebo.py -i samples/willow-garage.ifc \
@@ -79,16 +79,21 @@ python3 convert_ifc_to_gazebo.py -i samples/willow-garage.ifc \
   --open-doors --door-angle 90
 ```
 
-`--include-doors` exports every IFC door as its own SDF model with:
+`--include-doors` exports one SDF model per `IfcDoor` instance with:
 
 - a `frame_link` (visual + collision)
 - a `leaf_link` (visual + collision)
 - a `hinge_joint` between frame and leaf
 
+`WallsAndDoors` exports dynamic door models whose frame is fixed to the world
+and whose hinge joints can be controlled. `WallsAndOpenDoors` exports static
+door models with the leaf geometry pre-positioned at the open angle and fixed
+joints, so the door state cannot be changed at runtime.
+
 Door leaf materials such as handles and hardware are assigned to `leaf_link`.
 Separate hardware elements are also added when IFC aggregation, nesting, or
 element-connection relationships associate them with the door. In open-door
-mode, this attached geometry rotates with the leaf.
+mode, this attached geometry is pre-positioned and fixed with the leaf.
 
 Hinge placement accounts for left/right IFC definitions and reflected door
 transformations. When hinge material geometry is available, its position is
@@ -101,10 +106,14 @@ are absent, both leaves use the configured open angle and hinge at opposite
 outside edges. Leaf faces are separated into dominant connected components, so
 small fixed meeting components between the panes remain with the frame. Only
 recognized hardware components are attached to their nearest leaf.
+Lapin-style 3D door states are also respected: `Open in 3D` uses the resolved
+opening angle, while `Closed in 3D` and `Default` force a 0° leaf rotation.
 
-`--open-doors` rotates each leaf/hardware mesh into the open state and sets its
-hinge joint to the IFC panel angle, or 90° when the panel does not define an
-angle.
+`--open-doors` creates a static open-door model. Each leaf/hardware mesh is
+pre-positioned using the IFC panel angle (or 90° when the panel does not define
+an angle) and is fixed to the frame. Opening rotation is calculated in the
+door instance's own XY plane, so rotated IFC door instances remain aligned with
+their wall and opening direction. The state cannot be changed at runtime.
 
 Prepare environment 
 

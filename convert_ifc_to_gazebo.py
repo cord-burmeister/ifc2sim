@@ -171,6 +171,28 @@ def collect_doors(ifc_file) -> list[object]:
     return doors
 
 
+def _door_type_key(door) -> tuple[str, str]:
+    for relation in getattr(door, "IsTypedBy", ()) or ():
+        relating_type = getattr(relation, "RelatingType", None)
+        if relating_type is not None:
+            type_id = getattr(relating_type, "GlobalId", "") or str(getattr(relating_type, "id", lambda: "")())
+            type_name = (
+                getattr(relating_type, "Name", "")
+                or getattr(relating_type, "Tag", "")
+                or getattr(relating_type, "ObjectType", "")
+                or f"type_{type_id}"
+            )
+            return str(type_id or type_name), str(type_name)
+    door_id = getattr(door, "GlobalId", "") or getattr(door, "id", lambda: "")()
+    door_name = (
+        getattr(door, "Name", "")
+        or getattr(door, "Tag", "")
+        or getattr(door, "ObjectType", "")
+        or f"door_{door_id}"
+    )
+    return f"instance_{door_id or door_name}", str(door_name)
+
+
 def _iter_material_associations(entity) -> Iterable[object]:
     for association in getattr(entity, "HasAssociations", ()) or ():
         if association is None:
@@ -442,6 +464,61 @@ def _matrix_xy_determinant(matrix) -> float:
     return determinant if abs(determinant) > 1e-12 else 1.0
 
 
+def _matrix_xy_basis(matrix) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    if matrix is None:
+        return (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    origin = _matrix_transform(matrix, 0.0, 0.0, 0.0)
+    x_world = _matrix_transform(matrix, 1.0, 0.0, 0.0)
+    y_world = _matrix_transform(matrix, 0.0, 1.0, 0.0)
+    x_axis = tuple(x_world[index] - origin[index] for index in range(3))
+    y_axis = tuple(y_world[index] - origin[index] for index in range(3))
+
+    def unit(axis: tuple[float, float, float]) -> tuple[float, float, float]:
+        magnitude = math.sqrt(sum(value * value for value in axis))
+        if magnitude > 1e-12:
+            return tuple(value / magnitude for value in axis)
+        return (1.0, 0.0, 0.0)
+
+    x_unit = unit(x_axis)
+    y_unit = unit(y_axis)
+    return x_unit, y_unit
+
+
+def _rotate_point_in_door_plane(
+    point: tuple[float, float, float],
+    hinge: tuple[float, float, float],
+    angle: float,
+    x_axis: tuple[float, float, float],
+    y_axis: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    z_axis = (
+        x_axis[1] * y_axis[2] - x_axis[2] * y_axis[1],
+        x_axis[2] * y_axis[0] - x_axis[0] * y_axis[2],
+        x_axis[0] * y_axis[1] - x_axis[1] * y_axis[0],
+    )
+    z_magnitude = math.sqrt(sum(value * value for value in z_axis))
+    if z_magnitude > 1e-12:
+        z_axis = tuple(value / z_magnitude for value in z_axis)
+    else:
+        z_axis = (0.0, 0.0, 1.0)
+
+    offset = tuple(point[index] - hinge[index] for index in range(3))
+    along_x = sum(offset[index] * x_axis[index] for index in range(3))
+    along_y = sum(offset[index] * y_axis[index] for index in range(3))
+    along_z = sum(offset[index] * z_axis[index] for index in range(3))
+    cos_angle = math.cos(angle)
+    sin_angle = math.sin(angle)
+    rotated_x = cos_angle * along_x - sin_angle * along_y
+    rotated_y = sin_angle * along_x + cos_angle * along_y
+    return tuple(
+        hinge[index]
+        + rotated_x * x_axis[index]
+        + rotated_y * y_axis[index]
+        + along_z * z_axis[index]
+        for index in range(3)
+    )
+
+
 def _opposite_door_hinge_side(side: str) -> str:
     return "RIGHT" if side == "LEFT" else "LEFT"
 
@@ -484,7 +561,38 @@ def _iter_door_property_values(door) -> Iterable[tuple[str, object]]:
             yield from _iter_property_values(relating_type)
 
 
+def _normalize_door_3d_state(value: object) -> str | None:
+    if value is None:
+        return None
+    normalized = str(value).strip().lower().replace("_", " ")
+    normalized = re.sub(r"\s+", " ", normalized)
+    if "open" in normalized and "3d" in normalized:
+        return "OPEN"
+    if "closed" in normalized and "3d" in normalized:
+        return "CLOSED"
+    if "default" in normalized:
+        return "DEFAULT"
+    return None
+
+
+def _door_3d_state(door) -> str | None:
+    for name, value in _iter_door_property_values(door):
+        state = _normalize_door_3d_state(value)
+        if state is not None:
+            return state
+        lower_name = name.lower().replace(" ", "")
+        if "state" in lower_name and "3d" in lower_name:
+            state = _normalize_door_3d_state(value)
+            if state is not None:
+                return state
+    return None
+
+
 def _door_panel_specs(door, default_angle_degrees: float) -> list[tuple[str, float]]:
+    default_state = _door_3d_state(door)
+    effective_default_angle = (
+        0.0 if default_state in ("DEFAULT", "CLOSED") else default_angle_degrees
+    )
     operation_specs: list[tuple[str, float]] = []
     for _, value in _iter_door_property_values(door):
         if not isinstance(value, str) or "\"panels\"" not in value:
@@ -502,11 +610,19 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[tuple[str, flo
             side = "RIGHT" if "right" in operation else "LEFT" if "left" in operation else ""
             if not side:
                 side = "RIGHT" if float(panel.get("col", 0) or 0) > 0 else "LEFT"
-            angle_value = panel.get("angle", panel.get("openingAngle", panel.get("swingAngle", default_angle_degrees)))
+            panel_state = (
+                _normalize_door_3d_state(panel.get("state"))
+                or _normalize_door_3d_state(panel.get("doorState"))
+                or _normalize_door_3d_state(panel.get("state3d"))
+                or default_state
+            )
+            angle_value = panel.get("angle", panel.get("openingAngle", panel.get("swingAngle", effective_default_angle)))
             try:
                 angle_degrees = float(angle_value)
             except (TypeError, ValueError):
-                angle_degrees = default_angle_degrees
+                angle_degrees = effective_default_angle
+            if panel_state in ("DEFAULT", "CLOSED"):
+                angle_degrees = 0.0
             operation_specs.append((side, angle_degrees))
         if operation_specs:
             break
@@ -514,8 +630,8 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[tuple[str, flo
     if operation_specs:
         return operation_specs
     if "DOUBLE" in _door_operation_name(door):
-        return [("LEFT", default_angle_degrees), ("RIGHT", default_angle_degrees)]
-    return [(_door_hinge_side(door), default_angle_degrees)]
+        return [("LEFT", effective_default_angle), ("RIGHT", effective_default_angle)]
+    return [(_door_hinge_side(door), effective_default_angle)]
 
 
 def _door_rotating_material_ids(geometry, door) -> set[int]:
@@ -1598,14 +1714,6 @@ def extract_door_models(
             x = float(raw_vertices[index])
             y = float(raw_vertices[index + 1])
             z = float(raw_vertices[index + 2])
-            motion = motion_by_vertex.get(vertex_id)
-            if open_doors and motion is not None:
-                hinge_x, hinge_y, _ = motion["hinge_raw"]
-                signed_angle = motion["signed_angle"]
-                dx = x - hinge_x
-                dy = y - hinge_y
-                x = hinge_x + math.cos(signed_angle) * dx - math.sin(signed_angle) * dy
-                y = hinge_y + math.sin(signed_angle) * dx + math.cos(signed_angle) * dy
             if matrix is not None:
                 x, y, z = _matrix_transform(matrix, x, y, z)
             transformed_vertices.append((x * unit_scale, y * unit_scale, z * unit_scale))
@@ -1655,31 +1763,34 @@ def extract_door_models(
                 z *= unit_scale
                 attachment_world_vertices.append((x, y, z))
 
+            if not attachment_world_vertices:
+                continue
+
             attachment_center = tuple(
-                sum(vertex[axis] for vertex in attachment_world_vertices) / len(attachment_world_vertices)
+                sum(vertex[axis] for vertex in attachment_world_vertices)
+                / len(attachment_world_vertices)
                 for axis in range(3)
             )
             nearest_motion = min(
                 leaf_motions,
-                key=lambda motion: math.dist(attachment_center[:2], motion["center_world"][:2]),
+                key=lambda motion: math.dist(
+                    attachment_center[:2],
+                    motion["center_world"][:2],
+                ),
             )
             if open_doors:
-                hinge_position_world = nearest_motion["hinge_world"]
-                joint_angle = nearest_motion["joint_angle"]
-                cos_angle = math.cos(joint_angle)
-                sin_angle = math.sin(joint_angle)
+                door_x_axis, door_y_axis = _matrix_xy_basis(matrix)
                 attachment_world_vertices = [
-                    (
-                        hinge_position_world[0]
-                        + cos_angle * (x - hinge_position_world[0])
-                        - sin_angle * (y - hinge_position_world[1]),
-                        hinge_position_world[1]
-                        + sin_angle * (x - hinge_position_world[0])
-                        + cos_angle * (y - hinge_position_world[1]),
-                        z,
+                    _rotate_point_in_door_plane(
+                        vertex,
+                        nearest_motion["hinge_world"],
+                        nearest_motion["joint_angle"],
+                        door_x_axis,
+                        door_y_axis,
                     )
-                    for x, y, z in attachment_world_vertices
+                    for vertex in attachment_world_vertices
                 ]
+
             local_vertices.extend(
                 (
                     x - model_pose[0],
@@ -1730,16 +1841,43 @@ def extract_door_models(
             if not leaf_faces:
                 continue
             hinge_x, hinge_y, hinge_z = motion["hinge_world"]
+            hinge_local = (
+                hinge_x - model_pose[0],
+                hinge_y - model_pose[1],
+                hinge_z - model_pose[2],
+            )
+            joint_angle = motion["joint_angle"]
+            if open_doors:
+                door_x_axis, door_y_axis = _matrix_xy_basis(matrix)
+                hinge_world = motion["hinge_world"]
+                leaf_vertices = [
+                    _rotate_point_in_door_plane(
+                        (
+                            x + model_pose[0],
+                            y + model_pose[1],
+                            z + model_pose[2],
+                        ),
+                        hinge_world,
+                        joint_angle,
+                        door_x_axis,
+                        door_y_axis,
+                    )
+                    for x, y, z in leaf_vertices
+                ]
+                leaf_vertices = [
+                    (
+                        x - model_pose[0],
+                        y - model_pose[1],
+                        z - model_pose[2],
+                    )
+                    for x, y, z in leaf_vertices
+                ]
             leaves.append(
                 {
                     "name": f"leaf_{motion_index}",
                     "side": motion["side"],
-                    "hinge_position": (
-                        hinge_x - model_pose[0],
-                        hinge_y - model_pose[1],
-                        hinge_z - model_pose[2],
-                    ),
-                    "open_angle_radians": motion["joint_angle"] if open_doors else 0.0,
+                    "hinge_position": hinge_local,
+                    "open_angle_radians": joint_angle,
                     "vertices": leaf_vertices,
                     "faces": leaf_faces,
                     "faces_by_material": leaf_faces_by_material,
@@ -2133,6 +2271,7 @@ def write_door_model(
     frame_collision_mesh_name: str,
     frame_visual_mesh_name: str,
     leaves: list[dict],
+    open_doors: bool = False,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     model_name = xml_escape(model_name)
@@ -2142,7 +2281,7 @@ def write_door_model(
     content = f"""<?xml version="1.0" ?>
 <sdf version="1.7">
   <model name="{model_name}">
-    <static>true</static>
+    <static>{'true' if open_doors else 'false'}</static>
     <link name="frame_link">
       <collision name="frame_collision">
         <geometry>
@@ -2160,6 +2299,12 @@ def write_door_model(
       </visual>
     </link>
 """
+    if not open_doors:
+        content += """    <joint name="frame_fixed_joint" type="fixed">
+      <parent>world</parent>
+      <child>frame_link</child>
+    </joint>
+"""
     for leaf_index, leaf in enumerate(leaves, start=1):
         link_name = xml_escape(leaf["link_name"])
         joint_name = xml_escape(leaf["joint_name"])
@@ -2167,6 +2312,12 @@ def write_door_model(
         leaf_visual_mesh_uri = xml_escape(f"meshes/{leaf['visual_mesh_name']}")
         hinge_x, hinge_y, hinge_z = leaf["hinge_position"]
         open_angle = max(-math.pi, min(math.pi, float(leaf["open_angle_radians"])))
+        if open_angle < 0.0:
+            lower_angle = open_angle
+            upper_angle = 0.0
+        else:
+            lower_angle = 0.0
+            upper_angle = open_angle
         content += f"""    <link name="{link_name}">
       <collision name="{link_name}_collision">
         <geometry>
@@ -2183,15 +2334,23 @@ def write_door_model(
         </geometry>
       </visual>
     </link>
-    <joint name="{joint_name}" type="revolute">
+"""
+        if open_doors:
+            content += f"""    <joint name="{joint_name}_fixed" type="fixed">
+      <parent>frame_link</parent>
+      <child>{link_name}</child>
+    </joint>
+"""
+        else:
+            content += f"""    <joint name="{joint_name}" type="revolute">
       <parent>frame_link</parent>
       <child>{link_name}</child>
       <pose>{hinge_x:.6f} {hinge_y:.6f} {hinge_z:.6f} 0 0 0</pose>
       <axis>
         <xyz>0 0 1</xyz>
         <limit>
-          <lower>{open_angle:.6f}</lower>
-          <upper>{open_angle:.6f}</upper>
+          <lower>{lower_angle:.6f}</lower>
+          <upper>{upper_angle:.6f}</upper>
         </limit>
       </axis>
     </joint>
@@ -2231,7 +2390,7 @@ def write_world(
     path: Path,
     world_name: str,
     vertices: Iterable[tuple[float, float, float]],
-    include_models: list[tuple[str, tuple[float, float, float]]],
+    include_models: list[tuple],
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     world_name = xml_escape(world_name)
@@ -2302,11 +2461,20 @@ def write_world(
           </ode>
      </physics>
 """
-    for include_model_name, include_pose in include_models:
+    for include_entry in include_models:
+        include_model_name = include_entry[0]
+        include_pose = include_entry[1]
+        include_instance_name = include_entry[2] if len(include_entry) > 2 else None
         escaped_include_name = xml_escape(include_model_name)
         pose_x, pose_y, pose_z = include_pose
+        name_element = (
+            f"      <name>{xml_escape(include_instance_name)}</name>\n"
+            if include_instance_name is not None
+            else ""
+        )
         content += f"""    <include>
-      <uri>../models/{escaped_include_name}</uri>
+{name_element}"""
+        content += f"""      <uri>../models/{escaped_include_name}</uri>
       <pose>{pose_x:.6f} {pose_y:.6f} {pose_z:.6f} 0 0 0</pose>
     </include>
 """
@@ -2456,16 +2624,22 @@ def convert(
             door_angle_degrees=resolved_door_angle,
         )
         used_door_model_names: set[str] = set()
+        used_instance_names: set[str] = set()
         for model_index, door_model in enumerate(extracted_door_models, start=1):
             door = door_model["door"]
-            door_id = safe_name(getattr(door, "GlobalId", "") or f"door_{model_index}")
-            door_model_name = f"{world_name}_door_{door_id}"
+            type_key, type_name = _door_type_key(door)
+            instance_id = safe_name(
+                getattr(door, "GlobalId", "")
+                or getattr(door, "Tag", "")
+                or f"door_{model_index}"
+            )
+            type_id = safe_name(type_name or type_key or f"door_type_{model_index}")
+            door_model_name = f"{world_name}_door_{type_id}_{instance_id}"
             suffix_index = 2
             while door_model_name in used_door_model_names:
-                door_model_name = f"{world_name}_door_{door_id}_{suffix_index}"
+                door_model_name = f"{world_name}_door_{type_id}_{instance_id}_{suffix_index}"
                 suffix_index += 1
             used_door_model_names.add(door_model_name)
-            include_models.append((door_model_name, door_model["model_pose"]))
 
             door_model_dir = models_dir / door_model_name
             door_meshes_dir = door_model_dir / "meshes"
@@ -2518,9 +2692,19 @@ def convert(
                 frame_collision_mesh_name,
                 frame_visual_mesh_name,
                 sdf_leaves,
+                open_doors=open_doors,
             )
             write_model_config(door_model_dir / "model.config", door_model_name)
             all_vertices.extend(door_model["frame_vertices"])
+            instance_name = f"{door_model_name}_instance"
+            suffix_index = 2
+            while instance_name in used_instance_names:
+                instance_name = f"{door_model_name}_instance_{suffix_index}"
+                suffix_index += 1
+            used_instance_names.add(instance_name)
+            include_models.append(
+                (door_model_name, door_model["model_pose"], instance_name)
+            )
 
     if not all_vertices:
         raise ConversionError("No wall, slab, or door geometry was produced by the IFC conversion")
