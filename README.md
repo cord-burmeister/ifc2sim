@@ -16,6 +16,9 @@ The defaults are:
 The output uses a Gazebo model layout below the ROS package directory:
 
 - `worlds/<model_name>.world`
+- `worlds/<model_name>_storey_<storey_id>.world` for each IFC storey
+- `worlds/<model_name>_site_<site_id>.world` for each IFC site
+- `worlds/<model_name>_scopes.json` mapping generated site/storey worlds to IFC names and IDs
 - `models/<model_name>_walls/model.sdf`
 - `models/<model_name>_walls/model.config`
 - `models/<model_name>_walls/meshes/<mesh_name>.obj` for collision geometry
@@ -24,6 +27,8 @@ The output uses a Gazebo model layout below the ROS package directory:
 - `models/<model_name>_slabs/meshes/<mesh_name>.obj` and `.glb` for slab collision and visual geometry
 - `models/<model_name>_door_*/model.sdf` and `model.config` for each IFC door instance (when doors are enabled)
 - `models/<model_name>_door_*/meshes/frame.*` and `leaf.*` for each door instance's frame/leaf collision and visual geometry
+- `models/<model_name>_storey_*/model.sdf` and `model.config` with merged structure geometry per storey
+- `models/<model_name>_site_*/model.sdf` and `model.config` with merged structure geometry per site
 
 The model uses the relative URI `meshes/<mesh_name>.obj` for collision geometry and
 `meshes/<mesh_name>.glb` for visual geometry. The GLB embeds positions, normals,
@@ -45,7 +50,8 @@ are retained as a fallback for geometries that do not expose material IDs.
 
 The generated world also includes a Gazebo `GridConfig` plugin sized from the IFC
 wall bounding box. The grid cell length, horizontal and vertical cell counts, and
-grid position are derived automatically.
+grid position are derived automatically. Storey/site world files include metadata
+comments with their IFC site/storey names and IDs.
 
 Options can also be supplied positionally or by name:
 

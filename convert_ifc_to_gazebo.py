@@ -139,6 +139,46 @@ def _object_placement_matrix(entity):
     return matrix
 
 
+def _is_near_identity_matrix(matrix, tolerance: float = 1e-9) -> bool:
+    if matrix is None:
+        return True
+
+    origin = _matrix_transform(matrix, 0.0, 0.0, 0.0)
+    x_axis = _matrix_transform(matrix, 1.0, 0.0, 0.0)
+    y_axis = _matrix_transform(matrix, 0.0, 1.0, 0.0)
+    z_axis = _matrix_transform(matrix, 0.0, 0.0, 1.0)
+
+    basis = (
+        (x_axis[0] - origin[0], x_axis[1] - origin[1], x_axis[2] - origin[2]),
+        (y_axis[0] - origin[0], y_axis[1] - origin[1], y_axis[2] - origin[2]),
+        (z_axis[0] - origin[0], z_axis[1] - origin[1], z_axis[2] - origin[2]),
+    )
+    identity_basis = (
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, 1.0),
+    )
+
+    if any(abs(value) > tolerance for value in origin):
+        return False
+    for axis, identity_axis in zip(basis, identity_basis):
+        for component, identity_component in zip(axis, identity_axis):
+            if abs(component - identity_component) > tolerance:
+                return False
+    return True
+
+
+def _resolve_shape_matrix(entity, shape_matrix):
+    placement_matrix = _object_placement_matrix(entity)
+    if shape_matrix is None:
+        return placement_matrix
+    if placement_matrix is None:
+        return shape_matrix
+    if _is_near_identity_matrix(shape_matrix) and not _is_near_identity_matrix(placement_matrix):
+        return placement_matrix
+    return shape_matrix
+
+
 def collect_walls(ifc_file) -> list[object]:
     wall_types = ("IfcWall", "IfcWallStandardCase")
     walls: list[object] = []
@@ -169,6 +209,91 @@ def collect_doors(ifc_file) -> list[object]:
             seen_ids.add(id(door))
             doors.append(door)
     return doors
+
+
+def _entity_identifier(entity, fallback_prefix: str) -> str:
+    if entity is None:
+        return fallback_prefix
+    value = (
+        getattr(entity, "GlobalId", "")
+        or getattr(entity, "Name", "")
+        or getattr(entity, "LongName", "")
+        or getattr(entity, "Tag", "")
+    )
+    if value:
+        return safe_name(str(value))
+    entity_id = getattr(entity, "id", None)
+    if callable(entity_id):
+        try:
+            return f"{fallback_prefix}_{entity_id()}"
+        except Exception:
+            pass
+    return fallback_prefix
+
+
+def _spatial_containers(entity) -> list[object]:
+    containers: list[object] = []
+    for relation in getattr(entity, "ContainedInStructure", ()) or ():
+        relating = getattr(relation, "RelatingStructure", None)
+        if relating is not None:
+            containers.append(relating)
+    for relation in getattr(entity, "Decomposes", ()) or ():
+        relating = getattr(relation, "RelatingObject", None)
+        if relating is not None:
+            containers.append(relating)
+    return containers
+
+
+def _spatial_ancestor(entity, target_type: str):
+    pending = [entity]
+    visited: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None:
+            continue
+        current_id = id(current)
+        if current_id in visited:
+            continue
+        visited.add(current_id)
+        is_a = getattr(current, "is_a", None)
+        if callable(is_a) and current.is_a(target_type):
+            return current
+        pending.extend(_spatial_containers(current))
+    return None
+
+
+def _merge_geometry(
+    first_vertices: list[tuple[float, float, float]],
+    first_faces: list[tuple[int, int, int]],
+    first_faces_by_material: dict[str, list[tuple[int, int, int]]],
+    second_vertices: list[tuple[float, float, float]],
+    second_faces: list[tuple[int, int, int]],
+    second_faces_by_material: dict[str, list[tuple[int, int, int]]],
+) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]], dict[str, list[tuple[int, int, int]]]]:
+    vertices = list(first_vertices)
+    faces = list(first_faces)
+    faces_by_material: dict[str, list[tuple[int, int, int]]] = {
+        material: list(material_faces)
+        for material, material_faces in first_faces_by_material.items()
+    }
+
+    vertex_offset = len(vertices)
+    vertices.extend(second_vertices)
+    shifted_faces = [
+        (a + vertex_offset, b + vertex_offset, c + vertex_offset)
+        for a, b, c in second_faces
+    ]
+    faces.extend(shifted_faces)
+
+    shifted_faces_lookup = {
+        original_face: shifted_face
+        for original_face, shifted_face in zip(second_faces, shifted_faces)
+    }
+    for material, material_faces in second_faces_by_material.items():
+        target_faces = faces_by_material.setdefault(material, [])
+        target_faces.extend(shifted_faces_lookup[face] for face in material_faces)
+
+    return vertices, faces, faces_by_material
 
 
 def _door_type_key(door) -> tuple[str, str]:
@@ -1367,7 +1492,8 @@ def _extract_element_triangles(
             continue
 
         transform = getattr(shape, "transformation", None)
-        matrix = getattr(transform, "matrix", None) if transform is not None else None
+        shape_matrix = getattr(transform, "matrix", None) if transform is not None else None
+        matrix = _resolve_shape_matrix(element, shape_matrix)
         face_materials = _classify_faces_by_material_layers(
             raw_vertices,
             raw_faces,
@@ -1738,11 +1864,12 @@ def extract_door_models(
                 continue
 
             attachment_transform = getattr(attachment_shape, "transformation", None)
-            attachment_matrix = (
+            attachment_shape_matrix = (
                 getattr(attachment_transform, "matrix", None)
                 if attachment_transform is not None
                 else None
             )
+            attachment_matrix = attachment_shape_matrix
             if attachment_matrix is None:
                 attachment_matrix = _object_placement_matrix(attachment)
             attachment_material_names = _geometry_material_names(attachment_geometry)
@@ -2391,6 +2518,7 @@ def write_world(
     world_name: str,
     vertices: Iterable[tuple[float, float, float]],
     include_models: list[tuple],
+    metadata: dict[str, str] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     world_name = xml_escape(world_name)
@@ -2418,9 +2546,15 @@ def write_world(
     camera_y = center_y - camera_distance
     camera_z = max(grid_z + camera_distance * 0.45, camera_distance * 0.45)
 
+    metadata_comment = ""
+    if metadata:
+        for key, value in metadata.items():
+            metadata_comment += f"    <!-- {xml_escape(str(key))}: {xml_escape(str(value))} -->\n"
+
     content = f"""<?xml version="1.0" ?>
 <sdf version="1.7">
   <world name="{world_name}">
+{metadata_comment}
 
     <!-- Core simulation systems -->
     <plugin filename="gz-sim-physics-system"
@@ -2496,6 +2630,169 @@ def write_world(
 </sdf>
 """
     path.write_text(content, encoding="utf-8")
+
+
+def export_scoped_world(
+    ifc_file,
+    ifc_path: Path,
+    output_package: Path,
+    world_name: str,
+    material_mode: str,
+    include_doors: bool,
+    open_doors: bool,
+    door_angle: float,
+    walls: list[object],
+    slabs: list[object],
+    doors: list[object],
+    scope_label: str,
+    metadata: dict[str, str] | None = None,
+) -> tuple[Path | None, Path | None, int]:
+    wall_vertices, wall_faces, wall_faces_by_material, _ = extract_wall_triangles(ifc_file, walls)
+    slab_vertices, slab_faces, slab_faces_by_material, _ = extract_slab_triangles(ifc_file, slabs)
+
+    models_dir = output_package / "models"
+    worlds_dir = output_package / "worlds"
+    include_models: list[tuple[str, tuple[float, float, float], str]] = []
+    all_vertices: list[tuple[float, float, float]] = []
+    visual_mesh_path: Path | None = None
+
+    structure_vertices, structure_faces, structure_faces_by_material = _merge_geometry(
+        wall_vertices,
+        wall_faces,
+        wall_faces_by_material,
+        slab_vertices,
+        slab_faces,
+        slab_faces_by_material,
+    )
+    if structure_vertices and structure_faces:
+        structure_model_name = f"{world_name}_{scope_label}"
+        structure_model_dir = models_dir / structure_model_name
+        structure_meshes_dir = structure_model_dir / "meshes"
+        structure_collision_mesh_name = "structure.obj"
+        structure_visual_mesh_name = "structure.glb"
+        write_obj(
+            structure_meshes_dir / structure_collision_mesh_name,
+            structure_vertices,
+            structure_faces,
+        )
+        visual_mesh_path = structure_meshes_dir / structure_visual_mesh_name
+        write_glb(
+            visual_mesh_path,
+            structure_vertices,
+            structure_faces_by_material,
+            ifc_file,
+            ifc_path,
+            material_mode,
+        )
+        write_model(
+            structure_model_dir / "model.sdf",
+            structure_model_name,
+            structure_collision_mesh_name,
+            structure_visual_mesh_name,
+            "structure",
+        )
+        write_model_config(structure_model_dir / "model.config", structure_model_name)
+        include_models.append((structure_model_name, (0.0, 0.0, 0.0), f"{structure_model_name}_instance"))
+        all_vertices.extend(structure_vertices)
+
+    converted_door_count = 0
+    if include_doors and doors:
+        resolved_door_angle = 90.0 if open_doors else door_angle
+        extracted_door_models, converted_door_count = extract_door_models(
+            ifc_file,
+            doors,
+            open_doors=open_doors,
+            door_angle_degrees=resolved_door_angle,
+        )
+        used_door_model_names: set[str] = set()
+        used_instance_names: set[str] = set()
+        for model_index, door_model in enumerate(extracted_door_models, start=1):
+            door = door_model["door"]
+            type_key, type_name = _door_type_key(door)
+            instance_id = safe_name(
+                getattr(door, "GlobalId", "")
+                or getattr(door, "Tag", "")
+                or f"door_{model_index}"
+            )
+            type_id = safe_name(type_name or type_key or f"door_type_{model_index}")
+            door_model_name = f"{world_name}_door_{type_id}_{instance_id}"
+            suffix_index = 2
+            while door_model_name in used_door_model_names:
+                door_model_name = f"{world_name}_door_{type_id}_{instance_id}_{suffix_index}"
+                suffix_index += 1
+            used_door_model_names.add(door_model_name)
+
+            door_model_dir = models_dir / door_model_name
+            door_meshes_dir = door_model_dir / "meshes"
+            frame_collision_mesh_name = "frame.obj"
+            frame_visual_mesh_name = "frame.glb"
+
+            write_obj(
+                door_meshes_dir / frame_collision_mesh_name,
+                door_model["frame_vertices"],
+                door_model["frame_faces"],
+            )
+            write_glb(
+                door_meshes_dir / frame_visual_mesh_name,
+                door_model["frame_vertices"],
+                door_model["frame_faces_by_material"],
+                ifc_file,
+                ifc_path,
+                material_mode,
+            )
+            sdf_leaves: list[dict] = []
+            for leaf_index, leaf in enumerate(door_model["leaves"], start=1):
+                leaf_collision_mesh_name = f"leaf_{leaf_index}.obj"
+                leaf_visual_mesh_name = f"leaf_{leaf_index}.glb"
+                write_obj(
+                    door_meshes_dir / leaf_collision_mesh_name,
+                    leaf["vertices"],
+                    leaf["faces"],
+                )
+                write_glb(
+                    door_meshes_dir / leaf_visual_mesh_name,
+                    leaf["vertices"],
+                    leaf["faces_by_material"],
+                    ifc_file,
+                    ifc_path,
+                    material_mode,
+                )
+                sdf_leaves.append(
+                    {
+                        **leaf,
+                        "link_name": "leaf_link" if len(door_model["leaves"]) == 1 else f"leaf_link_{leaf_index}",
+                        "joint_name": "hinge_joint" if len(door_model["leaves"]) == 1 else f"hinge_joint_{leaf_index}",
+                        "collision_mesh_name": leaf_collision_mesh_name,
+                        "visual_mesh_name": leaf_visual_mesh_name,
+                    }
+                )
+                all_vertices.extend(leaf["vertices"])
+            write_door_model(
+                door_model_dir / "model.sdf",
+                door_model_name,
+                frame_collision_mesh_name,
+                frame_visual_mesh_name,
+                sdf_leaves,
+                open_doors=open_doors,
+            )
+            write_model_config(door_model_dir / "model.config", door_model_name)
+            all_vertices.extend(door_model["frame_vertices"])
+            instance_name = f"{door_model_name}_instance"
+            suffix_index = 2
+            while instance_name in used_instance_names:
+                instance_name = f"{door_model_name}_instance_{suffix_index}"
+                suffix_index += 1
+            used_instance_names.add(instance_name)
+            include_models.append(
+                (door_model_name, door_model["model_pose"], instance_name)
+            )
+
+    if not all_vertices:
+        return None, visual_mesh_path, converted_door_count
+
+    world_path = worlds_dir / f"{world_name}.world"
+    write_world(world_path, world_name, all_vertices, include_models, metadata=metadata)
+    return world_path, visual_mesh_path, converted_door_count
 
 
 def convert(
@@ -2710,6 +3007,150 @@ def convert(
         raise ConversionError("No wall, slab, or door geometry was produced by the IFC conversion")
 
     write_world(world_path, world_name, all_vertices, include_models)
+
+    doors_for_scopes = doors if include_doors else []
+    storey_groups: dict[str, dict[str, object]] = {}
+    site_groups: dict[str, dict[str, object]] = {}
+
+    def add_scoped_element(element, element_key: str) -> None:
+        storey = _spatial_ancestor(element, "IfcBuildingStorey")
+        site_source = storey if storey is not None else element
+        site = _spatial_ancestor(site_source, "IfcSite")
+        storey_key = _entity_identifier(storey, "unassigned_storey")
+        site_key = _entity_identifier(site, "unassigned_site")
+
+        storey_group = storey_groups.setdefault(
+            storey_key,
+            {
+                "storey": storey,
+                "site": site,
+                "site_key": site_key,
+                "walls": [],
+                "slabs": [],
+                "doors": [],
+            },
+        )
+        storey_group[element_key].append(element)
+
+        site_group = site_groups.setdefault(
+            site_key,
+            {
+                "site": site,
+                "walls": [],
+                "slabs": [],
+                "doors": [],
+            },
+        )
+        site_group[element_key].append(element)
+
+    for wall in walls:
+        add_scoped_element(wall, "walls")
+    for slab in slabs:
+        add_scoped_element(slab, "slabs")
+    for door in doors_for_scopes:
+        add_scoped_element(door, "doors")
+
+    scoped_manifest: dict[str, list[dict[str, str]]] = {
+        "storeys": [],
+        "sites": [],
+    }
+
+    for storey_key in sorted(storey_groups):
+        group = storey_groups[storey_key]
+        if not group["walls"] and not group["slabs"] and not group["doors"]:
+            continue
+        storey = group["storey"]
+        site = group["site"]
+        site_key = str(group["site_key"])
+        storey_name = (
+            str(getattr(storey, "Name", "") or getattr(storey, "LongName", "") or storey_key)
+            if storey is not None
+            else "unassigned_storey"
+        )
+        site_name = (
+            str(getattr(site, "Name", "") or getattr(site, "LongName", "") or site_key)
+            if site is not None
+            else "unassigned_site"
+        )
+        storey_world_name = f"{world_name}_storey_{storey_key}"
+        scoped_world_path, _, _ = export_scoped_world(
+            ifc_file,
+            ifc_path,
+            output_package,
+            storey_world_name,
+            material_mode,
+            include_doors,
+            open_doors,
+            door_angle,
+            group["walls"],
+            group["slabs"],
+            group["doors"],
+            scope_label="storey",
+            metadata={
+                "scope": "storey",
+                "storey_name": storey_name,
+                "storey_id": storey_key,
+                "site_name": site_name,
+                "site_id": site_key,
+            },
+        )
+        if scoped_world_path is not None:
+            scoped_manifest["storeys"].append(
+                {
+                    "world": str(scoped_world_path),
+                    "storey_name": storey_name,
+                    "storey_id": storey_key,
+                    "site_name": site_name,
+                    "site_id": site_key,
+                }
+            )
+
+    for site_key in sorted(site_groups):
+        group = site_groups[site_key]
+        if not group["walls"] and not group["slabs"] and not group["doors"]:
+            continue
+        site = group["site"]
+        site_name = (
+            str(getattr(site, "Name", "") or getattr(site, "LongName", "") or site_key)
+            if site is not None
+            else "unassigned_site"
+        )
+        site_world_name = f"{world_name}_site_{site_key}"
+        scoped_world_path, _, _ = export_scoped_world(
+            ifc_file,
+            ifc_path,
+            output_package,
+            site_world_name,
+            material_mode,
+            include_doors,
+            open_doors,
+            door_angle,
+            group["walls"],
+            group["slabs"],
+            group["doors"],
+            scope_label="site",
+            metadata={
+                "scope": "site",
+                "site_name": site_name,
+                "site_id": site_key,
+            },
+        )
+        if scoped_world_path is not None:
+            scoped_manifest["sites"].append(
+                {
+                    "world": str(scoped_world_path),
+                    "site_name": site_name,
+                    "site_id": site_key,
+                }
+            )
+
+    if scoped_manifest["storeys"] or scoped_manifest["sites"]:
+        worlds_dir.mkdir(parents=True, exist_ok=True)
+        scoped_manifest_path = worlds_dir / f"{world_name}_scopes.json"
+        scoped_manifest_path.write_text(
+            json.dumps(scoped_manifest, indent=2),
+            encoding="utf-8",
+        )
 
     return world_path, visual_mesh_path, wall_count, door_count
 
