@@ -25,6 +25,8 @@ The output uses a Gazebo model layout below the ROS package directory:
 - `models/<model_name>_walls/meshes/<mesh_name>.glb` for self-contained visual geometry
 - `models/<model_name>_slabs/model.sdf` and `model.config` for converted IFC slabs
 - `models/<model_name>_slabs/meshes/<mesh_name>.obj` and `.glb` for slab collision and visual geometry
+- `models/<model_name>_windows/model.sdf` and `model.config` for converted IFC windows
+- `models/<model_name>_windows/meshes/<mesh_name>.obj` and `.glb` for window collision and visual geometry
 - `models/<model_name>_door_*/model.sdf` and `model.config` for each IFC door instance (when doors are enabled)
 - `models/<model_name>_door_*/meshes/frame.*` and `leaf.*` for each door instance's frame/leaf collision and visual geometry
 - `models/<model_name>_storey_*/model.sdf` and `model.config` with merged structure geometry per storey
@@ -51,7 +53,9 @@ are retained as a fallback for geometries that do not expose material IDs.
 The generated world also includes a Gazebo `GridConfig` plugin sized from the IFC
 wall bounding box. The grid cell length, horizontal and vertical cell counts, and
 grid position are derived automatically. Storey/site world files include metadata
-comments with their IFC site/storey names and IDs.
+comments with their IFC site/storey names and IDs. Grouped IFC members (for
+example grouped doors and windows) are traversed when determining site/storey
+ownership for scoped exports.
 
 Options can also be supplied positionally or by name:
 
@@ -120,6 +124,7 @@ pre-positioned using the IFC panel angle (or 90° when the panel does not define
 an angle) and is fixed to the frame. Opening rotation is calculated in the
 door instance's own XY plane, so rotated IFC door instances remain aligned with
 their wall and opening direction. The state cannot be changed at runtime.
+Sliding doors are opened by lateral translation (sideways) instead of rotation.
 
 Prepare environment 
 

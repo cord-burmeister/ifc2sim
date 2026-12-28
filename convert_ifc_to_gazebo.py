@@ -211,6 +211,16 @@ def collect_doors(ifc_file) -> list[object]:
     return doors
 
 
+def collect_windows(ifc_file) -> list[object]:
+    windows: list[object] = []
+    seen_ids: set[int] = set()
+    for window in ifc_file.by_type("IfcWindow"):
+        if id(window) not in seen_ids:
+            seen_ids.add(id(window))
+            windows.append(window)
+    return windows
+
+
 def _entity_identifier(entity, fallback_prefix: str) -> str:
     if entity is None:
         return fallback_prefix
@@ -241,6 +251,16 @@ def _spatial_containers(entity) -> list[object]:
         relating = getattr(relation, "RelatingObject", None)
         if relating is not None:
             containers.append(relating)
+    for relation in getattr(entity, "HasAssignments", ()) or ():
+        is_a = getattr(relation, "is_a", None)
+        if callable(is_a) and relation.is_a("IfcRelAssignsToGroup"):
+            relating = getattr(relation, "RelatingGroup", None)
+            if relating is not None:
+                containers.append(relating)
+    for relation in getattr(entity, "IsGroupedBy", ()) or ():
+        for related in getattr(relation, "RelatedObjects", ()) or ():
+            if related is not None:
+                containers.append(related)
     return containers
 
 
@@ -518,6 +538,39 @@ def resolve_slab_material_layers(slab) -> tuple[list[tuple[str, float]], int]:
     return [], 1
 
 
+def resolve_window_weighted_materials(window) -> list[tuple[str, float]]:
+    weighted_materials: list[tuple[str, float]] = []
+
+    for material in _iter_material_associations(window):
+        weighted_materials.extend(_extract_weighted_materials(material))
+
+    if not weighted_materials:
+        for window_type in _iter_element_types(window):
+            for material in _iter_material_associations(window_type):
+                weighted_materials.extend(_extract_weighted_materials(material))
+
+    return weighted_materials
+
+
+def resolve_window_material_layers(window) -> tuple[list[tuple[str, float]], int]:
+    for material in _iter_material_associations(window):
+        layers, axis_index, from_usage = _extract_material_layers(material)
+        if layers:
+            return layers, axis_index if axis_index is not None else 1
+        if from_usage:
+            return [], 1
+
+    for window_type in _iter_element_types(window):
+        for material in _iter_material_associations(window_type):
+            layers, axis_index, from_usage = _extract_material_layers(material)
+            if layers:
+                return layers, axis_index if axis_index is not None else 1
+            if from_usage:
+                return [], 1
+
+    return [], 1
+
+
 def determine_dominant_material(weighted_materials: Iterable[tuple[str, float]]) -> str | None:
     weighted_counts: Counter[str] = Counter()
     for name, weight in weighted_materials:
@@ -713,12 +766,20 @@ def _door_3d_state(door) -> str | None:
     return None
 
 
-def _door_panel_specs(door, default_angle_degrees: float) -> list[tuple[str, float]]:
+def _default_slide_distance(door, panel_count: int) -> float:
+    panel_count = max(panel_count, 1)
+    overall_width = float(getattr(door, "OverallWidth", 0.0) or 0.0)
+    if overall_width > 0.0:
+        return overall_width / panel_count
+    return 0.9
+
+
+def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, float | str]]:
     default_state = _door_3d_state(door)
     effective_default_angle = (
         0.0 if default_state in ("DEFAULT", "CLOSED") else default_angle_degrees
     )
-    operation_specs: list[tuple[str, float]] = []
+    operation_specs: list[dict[str, float | str]] = []
     for _, value in _iter_door_property_values(door):
         if not isinstance(value, str) or "\"panels\"" not in value:
             continue
@@ -730,7 +791,9 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[tuple[str, flo
             if not isinstance(panel, dict):
                 continue
             operation = str(panel.get("operation", "")).lower()
-            if "swing" not in operation:
+            is_swing = "swing" in operation
+            is_sliding = "sliding" in operation
+            if not is_swing and not is_sliding:
                 continue
             side = "RIGHT" if "right" in operation else "LEFT" if "left" in operation else ""
             if not side:
@@ -741,6 +804,31 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[tuple[str, flo
                 or _normalize_door_3d_state(panel.get("state3d"))
                 or default_state
             )
+            if is_sliding:
+                slide_value = panel.get(
+                    "offset",
+                    panel.get(
+                        "openingWidth",
+                        panel.get("slideDistance", panel.get("distance", None)),
+                    ),
+                )
+                default_slide_distance = _default_slide_distance(door, len(panel_values) or 1)
+                try:
+                    slide_distance = abs(float(slide_value))
+                except (TypeError, ValueError):
+                    slide_distance = default_slide_distance
+                if panel_state in ("DEFAULT", "CLOSED"):
+                    slide_distance = 0.0
+                operation_specs.append(
+                    {
+                        "side": side,
+                        "angle_degrees": 0.0,
+                        "motion": "SLIDING",
+                        "slide_distance": slide_distance,
+                    }
+                )
+                continue
+
             angle_value = panel.get("angle", panel.get("openingAngle", panel.get("swingAngle", effective_default_angle)))
             try:
                 angle_degrees = float(angle_value)
@@ -748,15 +836,49 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[tuple[str, flo
                 angle_degrees = effective_default_angle
             if panel_state in ("DEFAULT", "CLOSED"):
                 angle_degrees = 0.0
-            operation_specs.append((side, angle_degrees))
+            operation_specs.append(
+                {
+                    "side": side,
+                    "angle_degrees": angle_degrees,
+                    "motion": "SWING",
+                    "slide_distance": 0.0,
+                }
+            )
         if operation_specs:
             break
 
     if operation_specs:
         return operation_specs
-    if "DOUBLE" in _door_operation_name(door):
-        return [("LEFT", effective_default_angle), ("RIGHT", effective_default_angle)]
-    return [(_door_hinge_side(door), effective_default_angle)]
+    operation_name = _door_operation_name(door)
+    is_sliding = "SLIDING" in operation_name
+    if "DOUBLE" in operation_name:
+        if is_sliding:
+            slide_distance = _default_slide_distance(door, 2)
+            return [
+                {"side": "LEFT", "angle_degrees": 0.0, "motion": "SLIDING", "slide_distance": slide_distance},
+                {"side": "RIGHT", "angle_degrees": 0.0, "motion": "SLIDING", "slide_distance": slide_distance},
+            ]
+        return [
+            {"side": "LEFT", "angle_degrees": effective_default_angle, "motion": "SWING", "slide_distance": 0.0},
+            {"side": "RIGHT", "angle_degrees": effective_default_angle, "motion": "SWING", "slide_distance": 0.0},
+        ]
+    if is_sliding:
+        return [
+            {
+                "side": _door_hinge_side(door),
+                "angle_degrees": 0.0,
+                "motion": "SLIDING",
+                "slide_distance": _default_slide_distance(door, 1),
+            }
+        ]
+    return [
+        {
+            "side": _door_hinge_side(door),
+            "angle_degrees": effective_default_angle,
+            "motion": "SWING",
+            "slide_distance": 0.0,
+        }
+    ]
 
 
 def _door_rotating_material_ids(geometry, door) -> set[int]:
@@ -1113,9 +1235,9 @@ def _order_panel_specs_for_groups(
     raw_vertices,
     raw_faces,
     groups: list[set[int]],
-    panel_specs: list[tuple[str, float]],
+    panel_specs: list[dict[str, float | str]],
     reflected: bool,
-) -> list[tuple[str, float]]:
+) -> list[dict[str, float | str]]:
     if len(groups) != len(panel_specs) or len(groups) < 2:
         return panel_specs
 
@@ -1143,13 +1265,13 @@ def _order_panel_specs_for_groups(
         )
         / (3 * len(groups[group_index])),
     )
-    specs_by_local_side: dict[str, list[tuple[str, float]]] = {"LEFT": [], "RIGHT": []}
+    specs_by_local_side: dict[str, list[dict[str, float | str]]] = {"LEFT": [], "RIGHT": []}
     for panel_spec in panel_specs:
-        panel_side, _ = panel_spec
+        panel_side = str(panel_spec.get("side", "LEFT"))
         local_side = _opposite_door_hinge_side(panel_side) if reflected else panel_side
         specs_by_local_side[local_side].append(panel_spec)
 
-    ordered_specs: list[tuple[str, float] | None] = [None] * len(groups)
+    ordered_specs: list[dict[str, float | str] | None] = [None] * len(groups)
     left_groups = ordered_group_indexes[: len(specs_by_local_side["LEFT"])]
     right_groups = ordered_group_indexes[-len(specs_by_local_side["RIGHT"]):]
     for group_index, panel_spec in zip(left_groups, specs_by_local_side["LEFT"]):
@@ -1468,8 +1590,10 @@ def _extract_element_triangles(
     from ifcopenshell import geom
 
     settings = geom.settings()
+    world_coords_enabled = False
     try:
-        settings.set(settings.USE_WORLD_COORDS, False)
+        settings.set(settings.USE_WORLD_COORDS, True)
+        world_coords_enabled = True
     except AttributeError:
         pass
 
@@ -1491,9 +1615,11 @@ def _extract_element_triangles(
         except Exception:
             continue
 
-        transform = getattr(shape, "transformation", None)
-        shape_matrix = getattr(transform, "matrix", None) if transform is not None else None
-        matrix = _resolve_shape_matrix(element, shape_matrix)
+        matrix = None
+        if not world_coords_enabled:
+            transform = getattr(shape, "transformation", None)
+            shape_matrix = getattr(transform, "matrix", None) if transform is not None else None
+            matrix = _resolve_shape_matrix(element, shape_matrix)
         face_materials = _classify_faces_by_material_layers(
             raw_vertices,
             raw_faces,
@@ -1573,6 +1699,24 @@ def extract_slab_triangles(
     )
 
 
+def extract_window_triangles(
+    ifc_file,
+    windows: Iterable[object],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[int, int, int]],
+    dict[str, list[tuple[int, int, int]]],
+    int,
+]:
+    return _extract_element_triangles(
+        ifc_file,
+        windows,
+        "IFC windows",
+        resolve_window_weighted_materials,
+        resolve_window_material_layers,
+    )
+
+
 def _extract_face_subset(
     vertices: list[tuple[float, float, float]],
     faces: list[tuple[int, int, int]],
@@ -1619,6 +1763,37 @@ def _extract_face_subset(
         subset_faces_by_material.setdefault(material_name, []).append(remapped_face)
 
     return subset_vertices, subset_faces, subset_faces_by_material
+
+
+def _placeholder_frame_from_hinge(
+    hinge_local: tuple[float, float, float],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[int, int, int]],
+    dict[str, list[tuple[int, int, int]]],
+]:
+    x, y, z = hinge_local
+    half_size = 0.005
+    height = 0.02
+    vertices = [
+        (x - half_size, y - half_size, z),
+        (x + half_size, y - half_size, z),
+        (x + half_size, y + half_size, z),
+        (x - half_size, y + half_size, z),
+        (x - half_size, y - half_size, z + height),
+        (x + half_size, y - half_size, z + height),
+        (x + half_size, y + half_size, z + height),
+        (x - half_size, y + half_size, z + height),
+    ]
+    faces = [
+        (0, 1, 2), (0, 2, 3),
+        (4, 6, 5), (4, 7, 6),
+        (0, 4, 5), (0, 5, 1),
+        (1, 5, 6), (1, 6, 2),
+        (2, 6, 7), (2, 7, 3),
+        (3, 7, 4), (3, 4, 0),
+    ]
+    return vertices, faces, {"Door frame": faces}
 
 
 def extract_door_models(
@@ -1718,6 +1893,8 @@ def extract_door_models(
                 or c in leaf_vertex_ids
             ):
                 leaf_face_indexes.add(face_index)
+        if not leaf_face_indexes and faces:
+            leaf_face_indexes = set(range(len(faces)))
 
         panel_specs = _door_panel_specs(door, math.degrees(angle))
         leaf_face_groups, fixed_leaf_material_faces = _split_leaf_faces(
@@ -1741,7 +1918,11 @@ def extract_door_models(
         )
         motion_by_vertex: dict[int, dict] = {}
         leaf_motions: list[dict] = []
-        for group_index, (panel_side, panel_angle_degrees) in enumerate(panel_specs):
+        for group_index, panel_spec in enumerate(panel_specs):
+            panel_side = str(panel_spec.get("side", "LEFT"))
+            panel_angle_degrees = float(panel_spec.get("angle_degrees", 0.0) or 0.0)
+            motion_kind = str(panel_spec.get("motion", "SWING"))
+            slide_distance = float(panel_spec.get("slide_distance", 0.0) or 0.0)
             group_faces = leaf_face_groups[group_index]
             group_vertices = {
                 vertex_id
@@ -1753,36 +1934,100 @@ def extract_door_models(
             xs = [float(raw_vertices[vertex_id * 3]) for vertex_id in group_vertices]
             ys = [float(raw_vertices[vertex_id * 3 + 1]) for vertex_id in group_vertices]
             zs = [float(raw_vertices[vertex_id * 3 + 2]) for vertex_id in group_vertices]
+            width_axis = 0 if (max(xs) - min(xs)) >= (max(ys) - min(ys)) else 1
+            secondary_axis = 1 - width_axis
+            primary_values = xs if width_axis == 0 else ys
+            secondary_values = ys if width_axis == 0 else xs
             local_side = (
                 _opposite_door_hinge_side(panel_side) if reflected else panel_side
             )
+            primary_min = min(primary_values)
+            primary_max = max(primary_values)
+            secondary_min = min(secondary_values)
+            secondary_max = max(secondary_values)
+            primary_span = max(primary_max - primary_min, 0.0)
+            primary_tolerance = max(primary_span * 0.05, 1e-6)
+            secondary_tolerance = max((secondary_max - secondary_min) * 0.05, 1e-6)
             group_hinge_vertices = [
                 vertex_id
                 for vertex_id in hinge_vertex_ids_from_geometry
-                if min(xs) <= float(raw_vertices[vertex_id * 3]) <= max(xs)
+                if (
+                    primary_min - primary_tolerance
+                    <= float(raw_vertices[vertex_id * 3 + width_axis])
+                    <= primary_max + primary_tolerance
+                    and secondary_min - secondary_tolerance
+                    <= float(raw_vertices[vertex_id * 3 + secondary_axis])
+                    <= secondary_max + secondary_tolerance
+                )
             ]
             if group_hinge_vertices:
-                hinge_x = sum(
-                    float(raw_vertices[vertex_id * 3])
+                near_min_side = [
+                    vertex_id
                     for vertex_id in group_hinge_vertices
-                ) / len(group_hinge_vertices)
-                hinge_y = sum(
-                    float(raw_vertices[vertex_id * 3 + 1])
+                    if abs(float(raw_vertices[vertex_id * 3 + width_axis]) - primary_min)
+                    <= primary_tolerance
+                ]
+                near_max_side = [
+                    vertex_id
                     for vertex_id in group_hinge_vertices
-                ) / len(group_hinge_vertices)
+                    if abs(float(raw_vertices[vertex_id * 3 + width_axis]) - primary_max)
+                    <= primary_tolerance
+                ]
+                if len(near_min_side) > len(near_max_side):
+                    chosen_hinge_vertices = near_min_side
+                elif len(near_max_side) > len(near_min_side):
+                    chosen_hinge_vertices = near_max_side
+                else:
+                    chosen_hinge_vertices = (
+                        near_min_side if local_side == "LEFT" else near_max_side
+                    )
+                if chosen_hinge_vertices:
+                    hinge_primary = sum(
+                        float(raw_vertices[vertex_id * 3 + width_axis])
+                        for vertex_id in chosen_hinge_vertices
+                    ) / len(chosen_hinge_vertices)
+                    hinge_secondary = sum(
+                        float(raw_vertices[vertex_id * 3 + secondary_axis])
+                        for vertex_id in chosen_hinge_vertices
+                    ) / len(chosen_hinge_vertices)
+                else:
+                    hinge_primary = (
+                        primary_min if local_side == "LEFT" else primary_max
+                    )
+                    hinge_secondary = sum(
+                        float(raw_vertices[vertex_id * 3 + secondary_axis])
+                        for vertex_id in group_hinge_vertices
+                    ) / len(group_hinge_vertices)
             else:
-                hinge_x = min(xs) if local_side == "LEFT" else max(xs)
-                hinge_y = (min(ys) + max(ys)) / 2.0
+                hinge_primary = (
+                    min(primary_values) if local_side == "LEFT" else max(primary_values)
+                )
+                hinge_secondary = (min(secondary_values) + max(secondary_values)) / 2.0
+            if width_axis == 0:
+                hinge_x, hinge_y = hinge_primary, hinge_secondary
+            else:
+                hinge_x, hinge_y = hinge_secondary, hinge_primary
             hinge_z = (min(zs) + max(zs)) / 2.0
             panel_angle = math.radians(max(-180.0, min(180.0, panel_angle_degrees)))
             signed_angle = panel_angle if local_side == "LEFT" else -panel_angle
             joint_angle = -signed_angle if reflected else signed_angle
+            slide_delta_primary = 0.0
+            if motion_kind == "SLIDING":
+                slide_delta_primary = -slide_distance if local_side == "LEFT" else slide_distance
+            slide_dx = slide_delta_primary if width_axis == 0 else 0.0
+            slide_dy = slide_delta_primary if width_axis == 1 else 0.0
             if matrix is not None:
                 world_hinge = _matrix_transform(matrix, hinge_x, hinge_y, hinge_z)
                 world_center = _matrix_transform(
                     matrix,
                     (min(xs) + max(xs)) / 2.0,
                     (min(ys) + max(ys)) / 2.0,
+                    hinge_z,
+                )
+                world_slide_end = _matrix_transform(
+                    matrix,
+                    hinge_x + slide_dx,
+                    hinge_y + slide_dy,
                     hinge_z,
                 )
             else:
@@ -1792,6 +2037,12 @@ def extract_door_models(
                     (min(ys) + max(ys)) / 2.0,
                     hinge_z,
                 )
+                world_slide_end = (hinge_x + slide_dx, hinge_y + slide_dy, hinge_z)
+            slide_vector_world = (
+                (world_slide_end[0] - world_hinge[0]) * unit_scale,
+                (world_slide_end[1] - world_hinge[1]) * unit_scale,
+                (world_slide_end[2] - world_hinge[2]) * unit_scale,
+            )
             motion = {
                 "face_indexes": group_faces,
                 "vertex_ids": group_vertices,
@@ -1801,6 +2052,8 @@ def extract_door_models(
                 "signed_angle": signed_angle,
                 "joint_angle": joint_angle,
                 "side": panel_side,
+                "motion_kind": motion_kind,
+                "slide_vector_world": slide_vector_world,
             }
             leaf_motions.append(motion)
             for vertex_id in group_vertices:
@@ -1906,17 +2159,24 @@ def extract_door_models(
                 ),
             )
             if open_doors:
-                door_x_axis, door_y_axis = _matrix_xy_basis(matrix)
-                attachment_world_vertices = [
-                    _rotate_point_in_door_plane(
-                        vertex,
-                        nearest_motion["hinge_world"],
-                        nearest_motion["joint_angle"],
-                        door_x_axis,
-                        door_y_axis,
-                    )
-                    for vertex in attachment_world_vertices
-                ]
+                if nearest_motion["motion_kind"] == "SLIDING":
+                    sx, sy, sz = nearest_motion["slide_vector_world"]
+                    attachment_world_vertices = [
+                        (x + sx, y + sy, z + sz)
+                        for x, y, z in attachment_world_vertices
+                    ]
+                else:
+                    door_x_axis, door_y_axis = _matrix_xy_basis(matrix)
+                    attachment_world_vertices = [
+                        _rotate_point_in_door_plane(
+                            vertex,
+                            nearest_motion["hinge_world"],
+                            nearest_motion["joint_angle"],
+                            door_x_axis,
+                            door_y_axis,
+                        )
+                        for vertex in attachment_world_vertices
+                    ]
 
             local_vertices.extend(
                 (
@@ -1945,7 +2205,7 @@ def extract_door_models(
                 leaf_face_indexes.add(face_index)
                 nearest_motion["face_indexes"].add(face_index)
 
-        if not faces or not leaf_face_indexes or len(leaf_face_indexes) == len(faces):
+        if not faces or not leaf_face_indexes:
             continue
 
         frame_face_indexes = set(range(len(faces))) - leaf_face_indexes
@@ -1975,43 +2235,54 @@ def extract_door_models(
             )
             joint_angle = motion["joint_angle"]
             if open_doors:
-                door_x_axis, door_y_axis = _matrix_xy_basis(matrix)
-                hinge_world = motion["hinge_world"]
-                leaf_vertices = [
-                    _rotate_point_in_door_plane(
+                if motion["motion_kind"] == "SLIDING":
+                    sx, sy, sz = motion["slide_vector_world"]
+                    leaf_vertices = [
+                        (x + sx, y + sy, z + sz)
+                        for x, y, z in leaf_vertices
+                    ]
+                else:
+                    door_x_axis, door_y_axis = _matrix_xy_basis(matrix)
+                    hinge_world = motion["hinge_world"]
+                    leaf_vertices = [
+                        _rotate_point_in_door_plane(
+                            (
+                                x + model_pose[0],
+                                y + model_pose[1],
+                                z + model_pose[2],
+                            ),
+                            hinge_world,
+                            joint_angle,
+                            door_x_axis,
+                            door_y_axis,
+                        )
+                        for x, y, z in leaf_vertices
+                    ]
+                    leaf_vertices = [
                         (
-                            x + model_pose[0],
-                            y + model_pose[1],
-                            z + model_pose[2],
-                        ),
-                        hinge_world,
-                        joint_angle,
-                        door_x_axis,
-                        door_y_axis,
-                    )
-                    for x, y, z in leaf_vertices
-                ]
-                leaf_vertices = [
-                    (
-                        x - model_pose[0],
-                        y - model_pose[1],
-                        z - model_pose[2],
-                    )
-                    for x, y, z in leaf_vertices
-                ]
+                            x - model_pose[0],
+                            y - model_pose[1],
+                            z - model_pose[2],
+                        )
+                        for x, y, z in leaf_vertices
+                    ]
             leaves.append(
                 {
                     "name": f"leaf_{motion_index}",
                     "side": motion["side"],
                     "hinge_position": hinge_local,
-                    "open_angle_radians": joint_angle,
+                    "open_angle_radians": joint_angle if motion["motion_kind"] != "SLIDING" else 0.0,
                     "vertices": leaf_vertices,
                     "faces": leaf_faces,
                     "faces_by_material": leaf_faces_by_material,
                 }
             )
-        if not frame_faces or not leaves:
+        if not leaves:
             continue
+        if not frame_faces:
+            frame_vertices, frame_faces, frame_faces_by_material = _placeholder_frame_from_hinge(
+                leaves[0]["hinge_position"]
+            )
 
         extracted_models.append(
             {
@@ -2643,12 +2914,14 @@ def export_scoped_world(
     door_angle: float,
     walls: list[object],
     slabs: list[object],
+    windows: list[object],
     doors: list[object],
     scope_label: str,
     metadata: dict[str, str] | None = None,
 ) -> tuple[Path | None, Path | None, int]:
     wall_vertices, wall_faces, wall_faces_by_material, _ = extract_wall_triangles(ifc_file, walls)
     slab_vertices, slab_faces, slab_faces_by_material, _ = extract_slab_triangles(ifc_file, slabs)
+    window_vertices, window_faces, window_faces_by_material, _ = extract_window_triangles(ifc_file, windows)
 
     models_dir = output_package / "models"
     worlds_dir = output_package / "worlds"
@@ -2663,6 +2936,14 @@ def export_scoped_world(
         slab_vertices,
         slab_faces,
         slab_faces_by_material,
+    )
+    structure_vertices, structure_faces, structure_faces_by_material = _merge_geometry(
+        structure_vertices,
+        structure_faces,
+        structure_faces_by_material,
+        window_vertices,
+        window_faces,
+        window_faces_by_material,
     )
     if structure_vertices and structure_faces:
         structure_model_name = f"{world_name}_{scope_label}"
@@ -2840,6 +3121,8 @@ def convert(
     wall_vertices, wall_faces, wall_faces_by_material, wall_count = extract_wall_triangles(ifc_file, walls)
     slabs = collect_slabs(ifc_file)
     slab_vertices, slab_faces, slab_faces_by_material, slab_count = extract_slab_triangles(ifc_file, slabs)
+    windows = collect_windows(ifc_file)
+    window_vertices, window_faces, window_faces_by_material, _window_count = extract_window_triangles(ifc_file, windows)
     door_count = 0
 
     base_name = safe_name(ifc_path.stem)
@@ -2910,6 +3193,32 @@ def convert(
         write_model_config(slabs_model_dir / "model.config", slabs_model_name)
         include_models.append((slabs_model_name, (0.0, 0.0, 0.0)))
         all_vertices.extend(slab_vertices)
+
+    if window_vertices and window_faces:
+        windows_model_name = f"{world_name}_windows"
+        windows_collision_mesh_name = f"{base_name}_{lod_name}_{material_mode}_windows.obj"
+        windows_visual_mesh_name = f"{base_name}_{lod_name}_{material_mode}_windows.glb"
+        windows_model_dir = models_dir / windows_model_name
+        windows_meshes_dir = windows_model_dir / "meshes"
+        write_obj(windows_meshes_dir / windows_collision_mesh_name, window_vertices, window_faces)
+        write_glb(
+            windows_meshes_dir / windows_visual_mesh_name,
+            window_vertices,
+            window_faces_by_material,
+            ifc_file,
+            ifc_path,
+            material_mode,
+        )
+        write_model(
+            windows_model_dir / "model.sdf",
+            windows_model_name,
+            windows_collision_mesh_name,
+            windows_visual_mesh_name,
+            "windows",
+        )
+        write_model_config(windows_model_dir / "model.config", windows_model_name)
+        include_models.append((windows_model_name, (0.0, 0.0, 0.0)))
+        all_vertices.extend(window_vertices)
 
     if include_doors:
         doors = collect_doors(ifc_file)
@@ -3009,6 +3318,7 @@ def convert(
     write_world(world_path, world_name, all_vertices, include_models)
 
     doors_for_scopes = doors if include_doors else []
+    windows_for_scopes = windows
     storey_groups: dict[str, dict[str, object]] = {}
     site_groups: dict[str, dict[str, object]] = {}
 
@@ -3027,6 +3337,7 @@ def convert(
                 "site_key": site_key,
                 "walls": [],
                 "slabs": [],
+                "windows": [],
                 "doors": [],
             },
         )
@@ -3038,6 +3349,7 @@ def convert(
                 "site": site,
                 "walls": [],
                 "slabs": [],
+                "windows": [],
                 "doors": [],
             },
         )
@@ -3047,6 +3359,8 @@ def convert(
         add_scoped_element(wall, "walls")
     for slab in slabs:
         add_scoped_element(slab, "slabs")
+    for window in windows_for_scopes:
+        add_scoped_element(window, "windows")
     for door in doors_for_scopes:
         add_scoped_element(door, "doors")
 
@@ -3057,7 +3371,7 @@ def convert(
 
     for storey_key in sorted(storey_groups):
         group = storey_groups[storey_key]
-        if not group["walls"] and not group["slabs"] and not group["doors"]:
+        if not group["walls"] and not group["slabs"] and not group["windows"] and not group["doors"]:
             continue
         storey = group["storey"]
         site = group["site"]
@@ -3084,6 +3398,7 @@ def convert(
             door_angle,
             group["walls"],
             group["slabs"],
+            group["windows"],
             group["doors"],
             scope_label="storey",
             metadata={
@@ -3107,7 +3422,7 @@ def convert(
 
     for site_key in sorted(site_groups):
         group = site_groups[site_key]
-        if not group["walls"] and not group["slabs"] and not group["doors"]:
+        if not group["walls"] and not group["slabs"] and not group["windows"] and not group["doors"]:
             continue
         site = group["site"]
         site_name = (
@@ -3127,6 +3442,7 @@ def convert(
             door_angle,
             group["walls"],
             group["slabs"],
+            group["windows"],
             group["doors"],
             scope_label="site",
             metadata={
