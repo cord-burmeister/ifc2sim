@@ -783,6 +783,76 @@ def _default_slide_distance(door, panel_count: int) -> float:
     return 0.9
 
 
+def _ifc_door_panel_specs(
+    door,
+    default_state: str | None,
+    effective_default_angle: float,
+    force_open: bool,
+) -> list[dict[str, float | str | bool]]:
+    panel_properties: list[object] = []
+    for relation in getattr(door, "IsTypedBy", ()) or ():
+        relating_type = getattr(relation, "RelatingType", None)
+        if relating_type is None:
+            continue
+        for definition in getattr(relating_type, "HasPropertySets", ()) or ():
+            if definition is not None and definition.is_a("IfcDoorPanelProperties"):
+                panel_properties.append(definition)
+    if not panel_properties:
+        return []
+
+    ordered_panels = sorted(
+        panel_properties,
+        key=lambda panel: {"LEFT": 0, "MIDDLE": 1, "RIGHT": 2}.get(
+            str(getattr(panel, "PanelPosition", "") or "").upper(),
+            3,
+        ),
+    )
+    panel_count = len(ordered_panels)
+    default_slide_distance = _default_slide_distance(door, panel_count)
+    specs: list[dict[str, float | str | bool]] = []
+    for panel in ordered_panels:
+        panel_position = str(getattr(panel, "PanelPosition", "") or "").upper()
+        panel_side = panel_position if panel_position in {"LEFT", "RIGHT"} else _door_hinge_side(door)
+        panel_operation = str(getattr(panel, "PanelOperation", "") or "").upper()
+        is_sliding = "SLID" in panel_operation
+        try:
+            panel_width_ratio = float(getattr(panel, "PanelWidth", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            panel_width_ratio = 0.0
+        panel_state = default_state
+        already_open_in_3d = panel_state == "OPEN"
+        if is_sliding:
+            slide_distance = default_slide_distance
+            if panel_width_ratio > 0.0:
+                slide_distance *= panel_width_ratio * panel_count
+            if not force_open and panel_state in ("DEFAULT", "CLOSED"):
+                slide_distance = 0.0
+            specs.append(
+                {
+                    "side": panel_side,
+                    "angle_degrees": 0.0,
+                    "motion": "SLIDING",
+                    "slide_distance": slide_distance,
+                    "already_open_in_3d": already_open_in_3d,
+                }
+            )
+            continue
+
+        angle_degrees = effective_default_angle
+        if not force_open and panel_state in ("DEFAULT", "CLOSED"):
+            angle_degrees = 0.0
+        specs.append(
+            {
+                "side": panel_side,
+                "angle_degrees": angle_degrees,
+                "motion": "SWING",
+                "slide_distance": 0.0,
+                "already_open_in_3d": already_open_in_3d,
+            }
+        )
+    return specs
+
+
 def _door_panel_specs(
     door, default_angle_degrees: float, force_open: bool = False
 ) -> list[dict[str, float | str | bool]]:
@@ -790,7 +860,15 @@ def _door_panel_specs(
     effective_default_angle = default_angle_degrees
     if not force_open and default_state in ("DEFAULT", "CLOSED"):
         effective_default_angle = 0.0
-    operation_specs: list[dict[str, float | str]] = []
+    semantic_specs = _ifc_door_panel_specs(
+        door,
+        default_state=default_state,
+        effective_default_angle=effective_default_angle,
+        force_open=force_open,
+    )
+    if semantic_specs:
+        return semantic_specs
+    operation_specs: list[dict[str, float | str | bool]] = []
     for _, value in _iter_door_property_values(door):
         if not isinstance(value, str) or "\"panels\"" not in value:
             continue
@@ -927,6 +1005,8 @@ def _door_rotating_material_ids(geometry, door) -> set[int]:
     for material_id, name in material_names.items():
         lower_name = name.lower()
         if "door leaf" in lower_name or "leaf" in lower_name or "door panel" in lower_name:
+            rotating_ids.add(material_id)
+        elif "glass" in lower_name:
             rotating_ids.add(material_id)
         elif "hardware" in lower_name or "handle" in lower_name or "hinge" in lower_name:
             rotating_ids.add(material_id)
@@ -1153,6 +1233,26 @@ def _split_leaf_faces(
         ys = [float(raw_vertices[vertex_id * 3 + 1]) for vertex_id in vertex_ids]
         return 0 if max(xs) - min(xs) >= max(ys) - min(ys) else 1
 
+    def assign_component_to_nearest_group(component: set[int], groups: list[set[int]]) -> None:
+        width_axis = component_width_axis(set().union(*groups))
+        center = component_metrics(component)[width_axis]
+        nearest_group = min(
+            range(panel_count),
+            key=lambda index: abs(
+                center
+                - sum(
+                    float(
+                        raw_vertices[
+                            int(raw_faces[face_index * 3]) * 3 + width_axis
+                        ]
+                    )
+                    for face_index in groups[index]
+                )
+                / len(groups[index])
+            ),
+        )
+        groups[nearest_group].update(component)
+
     structural_components = [
         component for component in components if not is_hardware_component(component)
     ]
@@ -1243,30 +1343,27 @@ def _split_leaf_faces(
 
     assigned = set().union(*groups)
     fixed_faces: set[int] = set()
+    group_extent_scores = [component_metrics(group)[2] for group in groups if group]
+    reference_extent_score = min(group_extent_scores) if group_extent_scores else 0.0
+    fixed_component_extent_threshold = reference_extent_score * 0.15
     for component in components:
         if component <= assigned:
             continue
         if not is_hardware_component(component):
-            fixed_faces.update(component)
+            material_names = component_material_names(component)
+            if any("glass" in material_name for material_name in material_names):
+                assign_component_to_nearest_group(component, groups)
+                continue
+            component_extent_score = component_metrics(component)[2]
+            if (
+                fixed_component_extent_threshold > 0.0
+                and component_extent_score <= fixed_component_extent_threshold
+            ):
+                fixed_faces.update(component)
+                continue
+            assign_component_to_nearest_group(component, groups)
             continue
-        width_axis = component_width_axis(set().union(*groups))
-        center = component_metrics(component)[width_axis]
-        nearest_group = min(
-            range(panel_count),
-            key=lambda index: abs(
-                center
-                - sum(
-                    float(
-                        raw_vertices[
-                            int(raw_faces[face_index * 3]) * 3 + width_axis
-                        ]
-                    )
-                    for face_index in groups[index]
-                )
-                / len(groups[index])
-            ),
-        )
-        groups[nearest_group].update(component)
+        assign_component_to_nearest_group(component, groups)
 
     return groups, fixed_faces
 
@@ -1322,6 +1419,59 @@ def _order_panel_specs_for_groups(
     if all(panel_spec is not None for panel_spec in ordered_specs):
         return [panel_spec for panel_spec in ordered_specs if panel_spec is not None]
     return panel_specs
+
+
+def _rebalance_two_leaf_groups_by_axis(
+    raw_vertices,
+    raw_faces,
+    groups: list[set[int]],
+) -> list[set[int]] | None:
+    if len(groups) != 2 or not groups[0] or not groups[1]:
+        return None
+
+    all_faces = set().union(*groups)
+    if not all_faces:
+        return None
+
+    vertex_ids = {
+        int(raw_faces[face_index * 3 + vertex_offset])
+        for face_index in all_faces
+        for vertex_offset in range(3)
+    }
+    if not vertex_ids:
+        return None
+
+    xs = [float(raw_vertices[vertex_id * 3]) for vertex_id in vertex_ids]
+    ys = [float(raw_vertices[vertex_id * 3 + 1]) for vertex_id in vertex_ids]
+    width_axis = 0 if max(xs) - min(xs) >= max(ys) - min(ys) else 1
+
+    face_centroids: list[tuple[int, float]] = []
+    for face_index in all_faces:
+        face_offset = face_index * 3
+        centroid = sum(
+            float(raw_vertices[int(raw_faces[face_offset + vertex_offset]) * 3 + width_axis])
+            for vertex_offset in range(3)
+        ) / 3.0
+        face_centroids.append((face_index, centroid))
+
+    if not face_centroids:
+        return None
+
+    separator = (min(value for _, value in face_centroids) + max(value for _, value in face_centroids)) / 2.0
+    rebalanced_groups = [set(), set()]
+    for face_index, centroid in face_centroids:
+        rebalanced_groups[0 if centroid <= separator else 1].add(face_index)
+
+    if not rebalanced_groups[0] or not rebalanced_groups[1]:
+        return None
+
+    old_ratio = max(len(groups[0]), len(groups[1])) / max(1, min(len(groups[0]), len(groups[1])))
+    new_ratio = max(len(rebalanced_groups[0]), len(rebalanced_groups[1])) / max(
+        1, min(len(rebalanced_groups[0]), len(rebalanced_groups[1]))
+    )
+    if new_ratio <= old_ratio * 0.7:
+        return rebalanced_groups
+    return None
 
 
 def _classify_faces_by_material_layers(
@@ -1948,6 +2098,13 @@ def extract_door_models(
             len(panel_specs),
             face_material_names,
         )
+        rebalanced_leaf_groups = _rebalance_two_leaf_groups_by_axis(
+            raw_vertices,
+            raw_faces,
+            leaf_face_groups,
+        )
+        if rebalanced_leaf_groups is not None:
+            leaf_face_groups = rebalanced_leaf_groups
         if fixed_leaf_material_faces:
             leaf_face_indexes.difference_update(fixed_leaf_material_faces)
         if len(leaf_face_groups) != len(panel_specs):

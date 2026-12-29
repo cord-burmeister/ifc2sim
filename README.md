@@ -116,6 +116,12 @@ are absent, both leaves use the configured open angle and hinge at opposite
 outside edges. Leaf faces are separated into dominant connected components, so
 small fixed meeting components between the panes remain with the frame. Only
 recognized hardware components are attached to their nearest leaf.
+For glass doors, glass submeshes are treated as part of the rotating leaf set,
+and two-leaf doors fall back to an axis-based face rebalance when component
+clustering is heavily skewed.
+When available, native IFC `IfcDoorPanelProperties` from the door type are used
+first to derive panel side and operation semantics before JSON-style panel
+metadata is considered.
 Lapin-style 3D door states are respected in `WallsAndDoors`: `Open in 3D` uses
 the resolved opening angle, while `Closed in 3D` and `Default` force a 0° leaf
 rotation.
