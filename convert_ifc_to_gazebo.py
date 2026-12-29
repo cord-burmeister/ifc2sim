@@ -759,6 +759,15 @@ def _door_3d_state(door) -> str | None:
         if state is not None:
             return state
         lower_name = name.lower().replace(" ", "")
+        normalized_value = str(value).strip().lower().replace("_", " ")
+        normalized_value = re.sub(r"\s+", " ", normalized_value)
+        if lower_name in {"openmode", "openmodetype"}:
+            if normalized_value in {"open", "opened"}:
+                return "OPEN"
+            if normalized_value in {"closed", "close"}:
+                return "CLOSED"
+            if normalized_value in {"default"}:
+                return "DEFAULT"
         if "state" in lower_name and "3d" in lower_name:
             state = _normalize_door_3d_state(value)
             if state is not None:
@@ -774,11 +783,13 @@ def _default_slide_distance(door, panel_count: int) -> float:
     return 0.9
 
 
-def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, float | str]]:
+def _door_panel_specs(
+    door, default_angle_degrees: float, force_open: bool = False
+) -> list[dict[str, float | str | bool]]:
     default_state = _door_3d_state(door)
-    effective_default_angle = (
-        0.0 if default_state in ("DEFAULT", "CLOSED") else default_angle_degrees
-    )
+    effective_default_angle = default_angle_degrees
+    if not force_open and default_state in ("DEFAULT", "CLOSED"):
+        effective_default_angle = 0.0
     operation_specs: list[dict[str, float | str]] = []
     for _, value in _iter_door_property_values(door):
         if not isinstance(value, str) or "\"panels\"" not in value:
@@ -804,6 +815,7 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
                 or _normalize_door_3d_state(panel.get("state3d"))
                 or default_state
             )
+            already_open_in_3d = panel_state == "OPEN"
             if is_sliding:
                 slide_value = panel.get(
                     "offset",
@@ -817,7 +829,7 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
                     slide_distance = abs(float(slide_value))
                 except (TypeError, ValueError):
                     slide_distance = default_slide_distance
-                if panel_state in ("DEFAULT", "CLOSED"):
+                if not force_open and panel_state in ("DEFAULT", "CLOSED"):
                     slide_distance = 0.0
                 operation_specs.append(
                     {
@@ -825,6 +837,7 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
                         "angle_degrees": 0.0,
                         "motion": "SLIDING",
                         "slide_distance": slide_distance,
+                        "already_open_in_3d": already_open_in_3d,
                     }
                 )
                 continue
@@ -834,7 +847,7 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
                 angle_degrees = float(angle_value)
             except (TypeError, ValueError):
                 angle_degrees = effective_default_angle
-            if panel_state in ("DEFAULT", "CLOSED"):
+            if not force_open and panel_state in ("DEFAULT", "CLOSED"):
                 angle_degrees = 0.0
             operation_specs.append(
                 {
@@ -842,6 +855,7 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
                     "angle_degrees": angle_degrees,
                     "motion": "SWING",
                     "slide_distance": 0.0,
+                    "already_open_in_3d": already_open_in_3d,
                 }
             )
         if operation_specs:
@@ -855,12 +869,36 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
         if is_sliding:
             slide_distance = _default_slide_distance(door, 2)
             return [
-                {"side": "LEFT", "angle_degrees": 0.0, "motion": "SLIDING", "slide_distance": slide_distance},
-                {"side": "RIGHT", "angle_degrees": 0.0, "motion": "SLIDING", "slide_distance": slide_distance},
+                {
+                    "side": "LEFT",
+                    "angle_degrees": 0.0,
+                    "motion": "SLIDING",
+                    "slide_distance": slide_distance,
+                    "already_open_in_3d": default_state == "OPEN",
+                },
+                {
+                    "side": "RIGHT",
+                    "angle_degrees": 0.0,
+                    "motion": "SLIDING",
+                    "slide_distance": slide_distance,
+                    "already_open_in_3d": default_state == "OPEN",
+                },
             ]
         return [
-            {"side": "LEFT", "angle_degrees": effective_default_angle, "motion": "SWING", "slide_distance": 0.0},
-            {"side": "RIGHT", "angle_degrees": effective_default_angle, "motion": "SWING", "slide_distance": 0.0},
+            {
+                "side": "LEFT",
+                "angle_degrees": effective_default_angle,
+                "motion": "SWING",
+                "slide_distance": 0.0,
+                "already_open_in_3d": default_state == "OPEN",
+            },
+            {
+                "side": "RIGHT",
+                "angle_degrees": effective_default_angle,
+                "motion": "SWING",
+                "slide_distance": 0.0,
+                "already_open_in_3d": default_state == "OPEN",
+            },
         ]
     if is_sliding:
         return [
@@ -869,6 +907,7 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
                 "angle_degrees": 0.0,
                 "motion": "SLIDING",
                 "slide_distance": _default_slide_distance(door, 1),
+                "already_open_in_3d": default_state == "OPEN",
             }
         ]
     return [
@@ -877,6 +916,7 @@ def _door_panel_specs(door, default_angle_degrees: float) -> list[dict[str, floa
             "angle_degrees": effective_default_angle,
             "motion": "SWING",
             "slide_distance": 0.0,
+            "already_open_in_3d": default_state == "OPEN",
         }
     ]
 
@@ -1896,7 +1936,11 @@ def extract_door_models(
         if not leaf_face_indexes and faces:
             leaf_face_indexes = set(range(len(faces)))
 
-        panel_specs = _door_panel_specs(door, math.degrees(angle))
+        panel_specs = _door_panel_specs(
+            door,
+            math.degrees(angle),
+            force_open=open_doors,
+        )
         leaf_face_groups, fixed_leaf_material_faces = _split_leaf_faces(
             raw_vertices,
             raw_faces,
@@ -1923,6 +1967,7 @@ def extract_door_models(
             panel_angle_degrees = float(panel_spec.get("angle_degrees", 0.0) or 0.0)
             motion_kind = str(panel_spec.get("motion", "SWING"))
             slide_distance = float(panel_spec.get("slide_distance", 0.0) or 0.0)
+            already_open_in_3d = bool(panel_spec.get("already_open_in_3d", False))
             group_faces = leaf_face_groups[group_index]
             group_vertices = {
                 vertex_id
@@ -2054,6 +2099,7 @@ def extract_door_models(
                 "side": panel_side,
                 "motion_kind": motion_kind,
                 "slide_vector_world": slide_vector_world,
+                "already_open_in_3d": already_open_in_3d,
             }
             leaf_motions.append(motion)
             for vertex_id in group_vertices:
@@ -2158,26 +2204,6 @@ def extract_door_models(
                     motion["center_world"][:2],
                 ),
             )
-            if open_doors:
-                if nearest_motion["motion_kind"] == "SLIDING":
-                    sx, sy, sz = nearest_motion["slide_vector_world"]
-                    attachment_world_vertices = [
-                        (x + sx, y + sy, z + sz)
-                        for x, y, z in attachment_world_vertices
-                    ]
-                else:
-                    door_x_axis, door_y_axis = _matrix_xy_basis(matrix)
-                    attachment_world_vertices = [
-                        _rotate_point_in_door_plane(
-                            vertex,
-                            nearest_motion["hinge_world"],
-                            nearest_motion["joint_angle"],
-                            door_x_axis,
-                            door_y_axis,
-                        )
-                        for vertex in attachment_world_vertices
-                    ]
-
             local_vertices.extend(
                 (
                     x - model_pose[0],
@@ -2234,7 +2260,7 @@ def extract_door_models(
                 hinge_z - model_pose[2],
             )
             joint_angle = motion["joint_angle"]
-            if open_doors:
+            if open_doors and not motion.get("already_open_in_3d", False):
                 if motion["motion_kind"] == "SLIDING":
                     sx, sy, sz = motion["slide_vector_world"]
                     leaf_vertices = [

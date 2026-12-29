@@ -116,14 +116,19 @@ are absent, both leaves use the configured open angle and hinge at opposite
 outside edges. Leaf faces are separated into dominant connected components, so
 small fixed meeting components between the panes remain with the frame. Only
 recognized hardware components are attached to their nearest leaf.
-Lapin-style 3D door states are also respected: `Open in 3D` uses the resolved
-opening angle, while `Closed in 3D` and `Default` force a 0° leaf rotation.
+Lapin-style 3D door states are respected in `WallsAndDoors`: `Open in 3D` uses
+the resolved opening angle, while `Closed in 3D` and `Default` force a 0° leaf
+rotation.
 
-`--open-doors` creates a static open-door model. Each leaf/hardware mesh is
-pre-positioned using the IFC panel angle (or 90° when the panel does not define
-an angle) and is fixed to the frame. Opening rotation is calculated in the
-door instance's own XY plane, so rotated IFC door instances remain aligned with
-their wall and opening direction. The state cannot be changed at runtime.
+`--open-doors` (and `WallsAndOpenDoors`) creates a static open-door model.
+Each leaf/hardware mesh is pre-positioned using the IFC panel angle (or 90°
+when the panel does not define an angle) and is fixed to the frame. In this
+mode, door state flags such as `Closed in 3D`/`Default` are ignored so every
+door leaf is exported in the open state; doors already marked `Open in 3D` keep
+their IFC-open geometry and are not rotated a second time. Opening rotation is
+calculated in the door instance's own XY plane, so rotated IFC door instances
+remain aligned with their wall and opening direction. The state cannot be
+changed at runtime.
 Sliding doors are opened by lateral translation (sideways) instead of rotation.
 
 Prepare environment 
