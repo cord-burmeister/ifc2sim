@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections import Counter
+from collections import Counter, deque
 import json
 import math
 import re
@@ -3086,6 +3086,343 @@ def write_world(
     path.write_text(content, encoding="utf-8")
 
 
+def _point_in_triangle_2d(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    cx: float,
+    cy: float,
+    tolerance: float = 1e-12,
+) -> bool:
+    denominator = ((by - cy) * (ax - cx)) + ((cx - bx) * (ay - cy))
+    if abs(denominator) <= tolerance:
+        return False
+    alpha = (((by - cy) * (px - cx)) + ((cx - bx) * (py - cy))) / denominator
+    beta = (((cy - ay) * (px - cx)) + ((ax - cx) * (py - cy))) / denominator
+    gamma = 1.0 - alpha - beta
+    return (
+        alpha >= -tolerance
+        and beta >= -tolerance
+        and gamma >= -tolerance
+    )
+
+
+def _mark_segment_on_grid(
+    occupied: list[list[bool]],
+    min_x: float,
+    min_y: float,
+    resolution: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> int:
+    height_px = len(occupied)
+    if height_px == 0:
+        return 0
+    width_px = len(occupied[0])
+    if width_px == 0:
+        return 0
+
+    dx = x2 - x1
+    dy = y2 - y1
+    length = math.hypot(dx, dy)
+    steps = max(1, int(math.ceil(length / max(resolution * 0.5, 1e-9))))
+    newly_marked = 0
+    for step in range(steps + 1):
+        t = step / steps
+        x = x1 + dx * t
+        y = y1 + dy * t
+        col = int(math.floor((x - min_x) / resolution))
+        row_cart = int(math.floor((y - min_y) / resolution))
+        if not (0 <= col < width_px and 0 <= row_cart < height_px):
+            continue
+        image_row = (height_px - 1) - row_cart
+        if not occupied[image_row][col]:
+            occupied[image_row][col] = True
+            newly_marked += 1
+    return newly_marked
+
+
+def _fill_enclosed_free_regions(occupied: list[list[bool]]) -> None:
+    height_px = len(occupied)
+    if height_px == 0:
+        return
+    width_px = len(occupied[0])
+    if width_px == 0:
+        return
+
+    reachable = [[False] * width_px for _ in range(height_px)]
+    queue: deque[tuple[int, int]] = deque()
+
+    def enqueue_if_free(row: int, col: int) -> None:
+        if not (0 <= row < height_px and 0 <= col < width_px):
+            return
+        if occupied[row][col] or reachable[row][col]:
+            return
+        reachable[row][col] = True
+        queue.append((row, col))
+
+    for col in range(width_px):
+        enqueue_if_free(0, col)
+        enqueue_if_free(height_px - 1, col)
+    for row in range(height_px):
+        enqueue_if_free(row, 0)
+        enqueue_if_free(row, width_px - 1)
+
+    while queue:
+        row, col = queue.popleft()
+        enqueue_if_free(row - 1, col)
+        enqueue_if_free(row + 1, col)
+        enqueue_if_free(row, col - 1)
+        enqueue_if_free(row, col + 1)
+
+    for row in range(height_px):
+        for col in range(width_px):
+            if not occupied[row][col] and not reachable[row][col]:
+                occupied[row][col] = True
+
+
+def write_nav2_occupancy_map(
+    maps_dir: Path,
+    map_name: str,
+    vertices: list[tuple[float, float, float]],
+    faces: list[tuple[int, int, int]],
+    resolution: float,
+    padding: float,
+    floor_clearance: float,
+    scan_height: float,
+    fill_wall_areas: bool,
+) -> tuple[Path, Path] | None:
+    if not vertices or not faces:
+        return None
+
+    xs = [vertex[0] for vertex in vertices]
+    ys = [vertex[1] for vertex in vertices]
+    min_x = min(xs) - padding
+    max_x = max(xs) + padding
+    min_y = min(ys) - padding
+    max_y = max(ys) + padding
+
+    width_m = max_x - min_x
+    height_m = max_y - min_y
+    if width_m <= 0.0 or height_m <= 0.0:
+        return None
+
+    width_px = max(1, int(math.ceil(width_m / resolution)))
+    height_px = max(1, int(math.ceil(height_m / resolution)))
+    occupied = [[False] * width_px for _ in range(height_px)]
+    occupied_cells_count = 0
+
+    min_z = min(vertex[2] for vertex in vertices)
+    z_clearance_cutoff = min_z + floor_clearance
+    z_scan_plane = min_z + scan_height
+    z_tolerance = 1e-9
+
+    for face in faces:
+        a, b, c = face
+        ax, ay, az = vertices[a]
+        bx, by, bz = vertices[b]
+        cx, cy, cz = vertices[c]
+        if max(az, bz, cz) <= z_clearance_cutoff:
+            continue
+        if z_scan_plane < min(az, bz, cz) or z_scan_plane > max(az, bz, cz):
+            continue
+
+        edge_points: list[tuple[float, float]] = []
+        triangle_points = (
+            (ax, ay, az),
+            (bx, by, bz),
+            (cx, cy, cz),
+        )
+        for start_index, end_index in ((0, 1), (1, 2), (2, 0)):
+            sx, sy, sz = triangle_points[start_index]
+            ex, ey, ez = triangle_points[end_index]
+            start_delta = sz - z_scan_plane
+            end_delta = ez - z_scan_plane
+            if abs(start_delta) <= z_tolerance and abs(end_delta) <= z_tolerance:
+                edge_points.append((sx, sy))
+                edge_points.append((ex, ey))
+                continue
+            if abs(start_delta) <= z_tolerance:
+                edge_points.append((sx, sy))
+                continue
+            if abs(end_delta) <= z_tolerance:
+                edge_points.append((ex, ey))
+                continue
+            if start_delta * end_delta < 0.0:
+                ratio = (z_scan_plane - sz) / (ez - sz)
+                edge_points.append((sx + (ex - sx) * ratio, sy + (ey - sy) * ratio))
+
+        deduped_points: list[tuple[float, float]] = []
+        for point in edge_points:
+            if any(
+                abs(point[0] - candidate[0]) <= 1e-9
+                and abs(point[1] - candidate[1]) <= 1e-9
+                for candidate in deduped_points
+            ):
+                continue
+            deduped_points.append(point)
+        if len(deduped_points) >= 2:
+            start_point = deduped_points[0]
+            end_point = deduped_points[1]
+            if len(deduped_points) > 2:
+                max_distance = -1.0
+                for start_candidate in range(len(deduped_points)):
+                    for end_candidate in range(start_candidate + 1, len(deduped_points)):
+                        current_distance = math.dist(
+                            deduped_points[start_candidate],
+                            deduped_points[end_candidate],
+                        )
+                        if current_distance > max_distance:
+                            max_distance = current_distance
+                            start_point = deduped_points[start_candidate]
+                            end_point = deduped_points[end_candidate]
+            occupied_cells_count += _mark_segment_on_grid(
+                occupied,
+                min_x,
+                min_y,
+                resolution,
+                start_point[0],
+                start_point[1],
+                end_point[0],
+                end_point[1],
+            )
+
+        projected_area = abs(
+            (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        )
+        if projected_area <= 1e-12:
+            continue
+
+        tri_min_x = min(ax, bx, cx)
+        tri_max_x = max(ax, bx, cx)
+        tri_min_y = min(ay, by, cy)
+        tri_max_y = max(ay, by, cy)
+
+        min_col = max(0, int(math.floor((tri_min_x - min_x) / resolution)))
+        max_col = min(width_px - 1, int(math.floor((tri_max_x - min_x) / resolution)))
+        min_row_cart = max(0, int(math.floor((tri_min_y - min_y) / resolution)))
+        max_row_cart = min(height_px - 1, int(math.floor((tri_max_y - min_y) / resolution)))
+        if min_col > max_col or min_row_cart > max_row_cart:
+            continue
+
+        for row_cart in range(min_row_cart, max_row_cart + 1):
+            sample_y = min_y + (row_cart + 0.5) * resolution
+            image_row = (height_px - 1) - row_cart
+            for col in range(min_col, max_col + 1):
+                sample_x = min_x + (col + 0.5) * resolution
+                if _point_in_triangle_2d(
+                    sample_x,
+                    sample_y,
+                    ax,
+                    ay,
+                    bx,
+                    by,
+                    cx,
+                    cy,
+                ):
+                    if not occupied[image_row][col]:
+                        occupied[image_row][col] = True
+                        occupied_cells_count += 1
+
+    if occupied_cells_count == 0:
+        for face in faces:
+            a, b, c = face
+            ax, ay, az = vertices[a]
+            bx, by, bz = vertices[b]
+            cx, cy, cz = vertices[c]
+            if max(az, bz, cz) <= z_clearance_cutoff:
+                continue
+            projected_area = abs(
+                (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            )
+            if projected_area <= 1e-12:
+                continue
+
+            tri_min_x = min(ax, bx, cx)
+            tri_max_x = max(ax, bx, cx)
+            tri_min_y = min(ay, by, cy)
+            tri_max_y = max(ay, by, cy)
+
+            min_col = max(0, int(math.floor((tri_min_x - min_x) / resolution)))
+            max_col = min(width_px - 1, int(math.floor((tri_max_x - min_x) / resolution)))
+            min_row_cart = max(0, int(math.floor((tri_min_y - min_y) / resolution)))
+            max_row_cart = min(height_px - 1, int(math.floor((tri_max_y - min_y) / resolution)))
+            if min_col > max_col or min_row_cart > max_row_cart:
+                continue
+
+            for row_cart in range(min_row_cart, max_row_cart + 1):
+                sample_y = min_y + (row_cart + 0.5) * resolution
+                image_row = (height_px - 1) - row_cart
+                for col in range(min_col, max_col + 1):
+                    sample_x = min_x + (col + 0.5) * resolution
+                    if _point_in_triangle_2d(
+                        sample_x,
+                        sample_y,
+                        ax,
+                        ay,
+                        bx,
+                        by,
+                        cx,
+                        cy,
+                    ):
+                        occupied[image_row][col] = True
+
+    if fill_wall_areas:
+        _fill_enclosed_free_regions(occupied)
+
+    maps_dir.mkdir(parents=True, exist_ok=True)
+    map_basename = safe_name(map_name)
+    pgm_path = maps_dir / f"{map_basename}.pgm"
+    yaml_path = maps_dir / f"{map_basename}.yaml"
+
+    with pgm_path.open("wb") as pgm_output:
+        pgm_output.write(f"P5\n{width_px} {height_px}\n255\n".encode("ascii"))
+        for row in occupied:
+            pgm_output.write(bytes(0 if cell else 254 for cell in row))
+
+    yaml_path.write_text(
+        "\n".join(
+            (
+                f"image: {pgm_path.name}",
+                "mode: trinary",
+                f"resolution: {resolution:.6f}",
+                f"origin: [{min_x:.6f}, {min_y:.6f}, 0.0]",
+                "negate: 0",
+                "occupied_thresh: 0.65",
+                "free_thresh: 0.25",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    return pgm_path, yaml_path
+
+
+def _append_transformed_mesh(
+    target_vertices: list[tuple[float, float, float]],
+    target_faces: list[tuple[int, int, int]],
+    source_vertices: list[tuple[float, float, float]],
+    source_faces: list[tuple[int, int, int]],
+    translation: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> None:
+    offset = len(target_vertices)
+    tx, ty, tz = translation
+    target_vertices.extend(
+        (x + tx, y + ty, z + tz)
+        for x, y, z in source_vertices
+    )
+    target_faces.extend(
+        (a + offset, b + offset, c + offset)
+        for a, b, c in source_faces
+    )
+
+
 def export_scoped_world(
     ifc_file,
     ifc_path: Path,
@@ -3101,6 +3438,12 @@ def export_scoped_world(
     doors: list[object],
     scope_label: str,
     metadata: dict[str, str] | None = None,
+    generate_nav2_maps: bool = True,
+    nav2_map_resolution: float = 0.05,
+    nav2_map_padding: float = 0.5,
+    nav2_floor_clearance: float = 0.05,
+    nav2_scan_height: float = 0.2,
+    nav2_fill_wall_areas: bool = False,
 ) -> tuple[Path | None, Path | None, int]:
     wall_vertices, wall_faces, wall_faces_by_material, _ = extract_wall_triangles(ifc_file, walls)
     slab_vertices, slab_faces, slab_faces_by_material, _ = extract_slab_triangles(ifc_file, slabs)
@@ -3110,6 +3453,8 @@ def export_scoped_world(
     worlds_dir = output_package / "worlds"
     include_models: list[tuple[str, tuple[float, float, float], str]] = []
     all_vertices: list[tuple[float, float, float]] = []
+    occupancy_vertices: list[tuple[float, float, float]] = list(wall_vertices)
+    occupancy_faces: list[tuple[int, int, int]] = list(wall_faces)
     visual_mesh_path: Path | None = None
 
     structure_vertices, structure_faces, structure_faces_by_material = _merge_geometry(
@@ -3241,6 +3586,14 @@ def export_scoped_world(
             )
             write_model_config(door_model_dir / "model.config", door_model_name)
             all_vertices.extend(door_model["frame_vertices"])
+            for leaf in door_model["leaves"]:
+                _append_transformed_mesh(
+                    occupancy_vertices,
+                    occupancy_faces,
+                    leaf["vertices"],
+                    leaf["faces"],
+                    door_model["model_pose"],
+                )
             instance_name = f"{door_model_name}_instance"
             suffix_index = 2
             while instance_name in used_instance_names:
@@ -3256,6 +3609,18 @@ def export_scoped_world(
 
     world_path = worlds_dir / f"{world_name}.world"
     write_world(world_path, world_name, all_vertices, include_models, metadata=metadata)
+    if generate_nav2_maps:
+        write_nav2_occupancy_map(
+            output_package / "maps",
+            world_name,
+            occupancy_vertices,
+            occupancy_faces,
+            nav2_map_resolution,
+            nav2_map_padding,
+            nav2_floor_clearance,
+            nav2_scan_height,
+            nav2_fill_wall_areas,
+        )
     return world_path, visual_mesh_path, converted_door_count
 
 
@@ -3267,6 +3632,12 @@ def convert(
     open_doors: bool = False,
     door_angle: float = 90.0,
     material_mode: str = "TX",
+    generate_nav2_maps: bool = True,
+    nav2_map_resolution: float = 0.05,
+    nav2_map_padding: float = 0.5,
+    nav2_floor_clearance: float = 0.05,
+    nav2_scan_height: float = 0.2,
+    nav2_fill_wall_areas: bool = False,
 ) -> tuple[Path, Path, int, int]:
     if not ifc_path.is_file():
         raise ConversionError(f"IFC input file not found: {ifc_path}")
@@ -3284,6 +3655,14 @@ def convert(
         raise ConversionError(
             f"Unsupported material mode '{material_mode}'. Supported modes: TX (textures), CO (colors)"
         )
+    if nav2_map_resolution <= 0.0:
+        raise ConversionError("Nav2 map resolution must be greater than 0")
+    if nav2_map_padding < 0.0:
+        raise ConversionError("Nav2 map padding must be greater than or equal to 0")
+    if nav2_floor_clearance < 0.0:
+        raise ConversionError("Nav2 floor clearance must be greater than or equal to 0")
+    if nav2_scan_height < 0.0:
+        raise ConversionError("Nav2 scan height must be greater than or equal to 0")
 
     include_doors = include_doors or normalized_level in ("wallsanddoors", "wallsandopendoors") or open_doors
     open_doors = open_doors or normalized_level == "wallsandopendoors"
@@ -3331,6 +3710,8 @@ def convert(
 
     include_models: list[tuple[str, tuple[float, float, float]]] = []
     all_vertices = list(wall_vertices)
+    occupancy_vertices: list[tuple[float, float, float]] = list(wall_vertices)
+    occupancy_faces: list[tuple[int, int, int]] = list(wall_faces)
 
     if wall_vertices and wall_faces:
         write_obj(collision_mesh_path, wall_vertices, wall_faces)
@@ -3485,6 +3866,14 @@ def convert(
             )
             write_model_config(door_model_dir / "model.config", door_model_name)
             all_vertices.extend(door_model["frame_vertices"])
+            for leaf in door_model["leaves"]:
+                _append_transformed_mesh(
+                    occupancy_vertices,
+                    occupancy_faces,
+                    leaf["vertices"],
+                    leaf["faces"],
+                    door_model["model_pose"],
+                )
             instance_name = f"{door_model_name}_instance"
             suffix_index = 2
             while instance_name in used_instance_names:
@@ -3499,6 +3888,18 @@ def convert(
         raise ConversionError("No wall, slab, or door geometry was produced by the IFC conversion")
 
     write_world(world_path, world_name, all_vertices, include_models)
+    if generate_nav2_maps:
+        write_nav2_occupancy_map(
+            output_package / "maps",
+            world_name,
+            occupancy_vertices,
+            occupancy_faces,
+            nav2_map_resolution,
+            nav2_map_padding,
+            nav2_floor_clearance,
+            nav2_scan_height,
+            nav2_fill_wall_areas,
+        )
 
     doors_for_scopes = doors if include_doors else []
     windows_for_scopes = windows
@@ -3591,6 +3992,12 @@ def convert(
                 "site_name": site_name,
                 "site_id": site_key,
             },
+            generate_nav2_maps=generate_nav2_maps,
+            nav2_map_resolution=nav2_map_resolution,
+            nav2_map_padding=nav2_map_padding,
+            nav2_floor_clearance=nav2_floor_clearance,
+            nav2_scan_height=nav2_scan_height,
+            nav2_fill_wall_areas=nav2_fill_wall_areas,
         )
         if scoped_world_path is not None:
             scoped_manifest["storeys"].append(
@@ -3633,6 +4040,12 @@ def convert(
                 "site_name": site_name,
                 "site_id": site_key,
             },
+            generate_nav2_maps=generate_nav2_maps,
+            nav2_map_resolution=nav2_map_resolution,
+            nav2_map_padding=nav2_map_padding,
+            nav2_floor_clearance=nav2_floor_clearance,
+            nav2_scan_height=nav2_scan_height,
+            nav2_fill_wall_areas=nav2_fill_wall_areas,
         )
         if scoped_world_path is not None:
             scoped_manifest["sites"].append(
@@ -3715,6 +4128,40 @@ def build_parser() -> argparse.ArgumentParser:
         type=str.upper,
         help="glTF material mode: TX uses textures, CO uses IFC material colors (default: TX)",
     )
+    parser.add_argument(
+        "--no-nav2-maps",
+        action="store_true",
+        help="Disable generation of Nav2 occupancy maps in output_package/maps",
+    )
+    parser.add_argument(
+        "--nav2-map-resolution",
+        type=float,
+        default=0.05,
+        help="Resolution in metres/pixel for generated Nav2 occupancy maps (default: 0.05)",
+    )
+    parser.add_argument(
+        "--nav2-map-padding",
+        type=float,
+        default=0.5,
+        help="Padding in metres added around generated Nav2 occupancy maps (default: 0.5)",
+    )
+    parser.add_argument(
+        "--nav2-floor-clearance",
+        type=float,
+        default=0.05,
+        help="Ignore occupied geometry up to this height above the local floor when generating Nav2 maps (default: 0.05)",
+    )
+    parser.add_argument(
+        "--nav2-scan-height",
+        type=float,
+        default=0.2,
+        help="Lidar scan height above local floor used to sample occupied geometry for Nav2 maps (default: 0.2)",
+    )
+    parser.add_argument(
+        "--nav2-fill-wall-areas",
+        action="store_true",
+        help="Fill enclosed wall-cross-section regions as occupied in Nav2 maps (disabled by default)",
+    )
     return parser
 
 
@@ -3737,6 +4184,12 @@ def main(argv: list[str] | None = None) -> int:
             open_doors=args.open_doors,
             door_angle=args.door_angle,
             material_mode=args.material_mode,
+            generate_nav2_maps=not args.no_nav2_maps,
+            nav2_map_resolution=args.nav2_map_resolution,
+            nav2_map_padding=args.nav2_map_padding,
+            nav2_floor_clearance=args.nav2_floor_clearance,
+            nav2_scan_height=args.nav2_scan_height,
+            nav2_fill_wall_areas=args.nav2_fill_wall_areas,
         )
     except ConversionError as exc:
         parser.error(str(exc))

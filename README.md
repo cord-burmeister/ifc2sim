@@ -19,6 +19,9 @@ The output uses a Gazebo model layout below the ROS package directory:
 - `worlds/<model_name>_storey_<storey_id>.world` for each IFC storey
 - `worlds/<model_name>_site_<site_id>.world` for each IFC site
 - `worlds/<model_name>_scopes.json` mapping generated site/storey worlds to IFC names and IDs
+- `maps/<model_name>.pgm` and `maps/<model_name>.yaml` Nav2 occupancy grid for the full project world
+- `maps/<model_name>_storey_<storey_id>.pgm` and `.yaml` Nav2 occupancy grids per IFC storey
+- `maps/<model_name>_site_<site_id>.pgm` and `.yaml` Nav2 occupancy grids per IFC site
 - `models/<model_name>_walls/model.sdf`
 - `models/<model_name>_walls/model.config`
 - `models/<model_name>_walls/meshes/<mesh_name>.obj` for collision geometry
@@ -65,6 +68,15 @@ python3 convert_ifc_to_gazebo.py -i samples/willow-garage.ifc \
   --level-of-detail WallsOnly \
   --material-mode TX
 ```
+
+Nav2 occupancy map generation is enabled by default and can be tuned with:
+
+- `--nav2-map-resolution` (metres/pixel, default `0.05`)
+- `--nav2-map-padding` (metres around geometry, default `0.5`)
+- `--nav2-floor-clearance` (metres above local floor ignored for occupancy, default `0.05`; useful to ignore door thresholds)
+- `--nav2-scan-height` (metres above local floor used as lidar sampling plane, default `0.2`; useful to keep door openings free when only lintels are above scan height)
+- `--nav2-fill-wall-areas` (optional: fill enclosed wall-cross-section regions; disabled by default)
+- `--no-nav2-maps` to disable map generation
 
 Material mode is included in generated output names in addition to the level of
 detail:
